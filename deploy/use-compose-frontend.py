@@ -8,7 +8,10 @@ import tempfile
 from pathlib import Path
 
 
-VHOST = Path("/etc/nginx/sites-available/padacha-app")
+VHOSTS = tuple(
+    Path("/etc/nginx/sites-available") / name
+    for name in ("padacha-app", "evotor-demo-probe", "koko.padacha.ru")
+)
 LEGACY_FRONTEND = """    location / {
         root /opt/padacha-evotor-probe/frontend;
         try_files $uri $uri/ /index.html;
@@ -29,7 +32,7 @@ def replacement(config):
     if config.count(COMPOSE_FRONTEND) == 1 and LEGACY_FRONTEND not in config:
         return config
     if config.count(LEGACY_FRONTEND) != 1 or COMPOSE_FRONTEND in config:
-        raise ValueError("Не найден однозначный блок раздачи фронтенда padacha-app")
+        raise ValueError("Не найден однозначный блок раздачи фронтенда")
     return config.replace(LEGACY_FRONTEND, COMPOSE_FRONTEND, 1)
 
 
@@ -53,23 +56,32 @@ def reload_nginx():
 
 
 def main():
-    current = VHOST.read_text(encoding="utf-8")
-    updated = replacement(current)
-    if updated == current:
-        reload_nginx()
-        return
+    changes = {}
+    for path in VHOSTS:
+        current = path.read_text(encoding="utf-8")
+        updated = replacement(current)
+        if updated != current:
+            changes[path] = (current, updated)
 
-    with tempfile.NamedTemporaryFile(prefix="padacha-app-nginx-", suffix=".conf", dir="/var/backups", delete=False) as stream:
-        backup = Path(stream.name)
-    shutil.copyfile(VHOST, backup)
-    print(f"Сохранена конфигурация nginx: {backup}", flush=True)
+    for path in changes:
+        with tempfile.NamedTemporaryFile(
+            prefix=f"{path.name}-nginx-", suffix=".conf", dir="/var/backups", delete=False
+        ) as stream:
+            backup = Path(stream.name)
+        shutil.copyfile(path, backup)
+        print(f"Сохранена конфигурация nginx: {backup}", flush=True)
 
-    replace_config(VHOST, updated)
+    applied = []
     try:
+        for path, (_, updated) in changes.items():
+            replace_config(path, updated)
+            applied.append(path)
         reload_nginx()
     except (OSError, subprocess.CalledProcessError):
-        replace_config(VHOST, current)
-        reload_nginx()
+        for path in reversed(applied):
+            replace_config(path, changes[path][0])
+        if applied:
+            reload_nginx()
         raise
 
 
