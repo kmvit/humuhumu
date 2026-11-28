@@ -122,6 +122,8 @@ class ProductSerializer(serializers.ModelSerializer):
     thumbnail = serializers.SerializerMethodField()
     # Только чтение: флаг ставит применение генерации, а не клиент.
     image_is_generated = serializers.BooleanField(read_only=True)
+    is_archived = serializers.BooleanField(required=False)
+    has_orders = serializers.BooleanField(read_only=True)
     likes = serializers.SerializerMethodField()
     # Варианты приходят и уходят вместе с товаром: гостю нечего делать с
     # карточкой без цен, а админка правит их одной формой. Запись — через
@@ -155,6 +157,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "thumbnail",
             "image_is_generated",
             "is_available",
+            "is_archived",
+            "has_orders",
             "sort_order",
             "variants",
             "modifier_groups",
@@ -164,6 +168,14 @@ class ProductSerializer(serializers.ModelSerializer):
             "prep_minutes",
             "is_stopped",
         )
+
+    def validate(self, attrs):
+        # В полном multipart-запросе DRF считает отсутствующую галочку снятой.
+        if "is_archived" not in self.initial_data:
+            attrs.pop("is_archived", None)
+        if attrs.get("is_archived", getattr(self.instance, "is_archived", False)):
+            attrs["is_available"] = False
+        return attrs
 
     def create(self, validated_data):
         if "image" in validated_data:

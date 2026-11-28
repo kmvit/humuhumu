@@ -178,6 +178,8 @@ export interface Product {
   /** Фото нарисовано нейросетью — в меню рядом с ним стоит «иллюстрация». */
   image_is_generated: boolean;
   is_available: boolean;
+  is_archived?: boolean;
+  has_orders?: boolean;
   sort_order: number;
   /** Минимум один. Гостю приходят только продающиеся. */
   variants: ProductVariant[];

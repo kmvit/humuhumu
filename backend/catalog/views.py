@@ -4,16 +4,18 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Count, Prefetch, ProtectedError
+from django.db.models import Count, Exists, OuterRef, Prefetch, ProtectedError
 from django.utils import timezone
 from rest_framework import generics, mixins, serializers, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.generics import get_object_or_404
 from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 
 from users.permissions import IsAdminRole, ReadOnlyOrAdmin
 
 from inventory.models import StockItem
+from orders.models import OrderItem
 
 from .image_ai import build_prompt, build_refine_prompt
 from .models import (
@@ -93,8 +95,7 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
     serializer_class = ProductSerializer
     permission_classes = [ReadOnlyOrAdmin]
     protected_message = (
-        "Товар есть в заказах — удалить нельзя, иначе рассыплется история. "
-        "Снимите галочку «В меню», чтобы убрать его из продажи."
+        "Блюдо используется в заказах или настройках. Его можно отправить в архив."
     )
 
     def get_permissions(self):
@@ -116,7 +117,7 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
             ),
         )
         if getattr(self.request.user, "role", None) != "admin":
-            qs = qs.filter(is_available=True).prefetch_related(
+            qs = qs.filter(is_available=True, is_archived=False).prefetch_related(
                 Prefetch(
                     "variants",
                     queryset=ProductVariant.objects.filter(is_active=True),
@@ -125,6 +126,14 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
             )
         else:
             qs = qs.prefetch_related("variants", groups)
+            if self.action == "list":
+                if self.request.query_params.get("include_archived") != "1":
+                    qs = qs.filter(is_archived=False)
+                qs = qs.annotate(
+                    has_orders=Exists(
+                        OrderItem.objects.filter(variant__product_id=OuterRef("pk"))
+                    )
+                )
         category = self.request.query_params.get("category")
         if category:
             qs = qs.filter(category_id=category)
@@ -265,13 +274,15 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
         return self._respond_with(product, status.HTTP_201_CREATED)
 
     def update(self, request, *args, **kwargs):
-        product = self.get_object()
-        ser = self.get_serializer(
-            product, data=request.data, partial=kwargs.pop("partial", False)
-        )
-        ser.is_valid(raise_exception=True)
-        rows = request.data.get("variants") or self._legacy_variants(request, product)
         with transaction.atomic():
+            product = get_object_or_404(
+                Product.objects.select_for_update(), pk=self.get_object().pk
+            )
+            ser = self.get_serializer(
+                product, data=request.data, partial=kwargs.pop("partial", False)
+            )
+            ser.is_valid(raise_exception=True)
+            rows = request.data.get("variants") or self._legacy_variants(request, product)
             product = ser.save()
             if rows:
                 self._sync_variants(product, rows)
@@ -308,7 +319,9 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def top(self, request):
         """Топ блюд по лайкам (только с лайками)."""
-        qs = self.get_queryset().filter(likes_count__gt=0).order_by("-likes_count")[:12]
+        qs = self.get_queryset().filter(
+            is_archived=False, likes_count__gt=0
+        ).order_by("-likes_count")[:12]
         return Response(self.get_serializer(qs, many=True).data)
 
 class ModifierGroupViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
@@ -492,7 +505,7 @@ def _apply_generation(generation):
         save=False,
     )
     product.image_is_generated = True
-    product.save()
+    product.save(update_fields=["image", "image_is_generated"])
 
     # «В меню» у блюда ровно одна картинка — снимаем метку с прежней.
     ImageGeneration.objects.filter(product=product).exclude(pk=generation.pk).update(

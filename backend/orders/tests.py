@@ -9,11 +9,13 @@ from rest_framework.test import APITestCase
 from catalog.models import (
     Category,
     Modifier,
+    ModifierEffect,
     ModifierGroup,
     Product,
     ProductVariant,
 )
 from core.models import SiteSettings
+from inventory.models import RecipeItem, StockCategory, StockItem, StockMovement
 from payments.acquiring import YooKassaAcquirer
 from payments.models import Payment
 from payments.services import apply_payment_result
@@ -148,6 +150,74 @@ class CounterModeTests(OrderFlowBase):
         self.assertEqual(res.status_code, 201)
         order = Order.objects.get()
         self.assertEqual(order.status, Order.Status.OPEN)
+
+    def test_archived_product_keeps_order_stock_and_sales_history(self):
+        self.set_mode("counter")
+        admin = User.objects.create_user("owner", role=User.Role.ADMIN)
+        beans = StockItem.objects.create(
+            category=StockCategory.objects.create(name="Бар"),
+            name="Зерно", unit="g", quantity=Decimal("200"),
+        )
+        RecipeItem.objects.create(variant=self.latte_v, item=beans, quantity=Decimal("18"))
+        options = ModifierGroup.objects.create(name="Добавки", max_choices=1)
+        options.products.add(self.latte)
+        shot = Modifier.objects.create(group=options, name="Шот", price_delta=Decimal("60"))
+        ModifierEffect.objects.create(
+            modifier=shot, kind=ModifierEffect.Kind.ADD, item=beans, quantity=Decimal("18"),
+        )
+        cart = {"items": [{"variant": self.latte_v.id, "quantity": 2, "modifiers": [shot.id]}]}
+        placed = self.client.post("/api/orders/place/", cart, format="json")
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get()
+        url = f"/api/orders/{order.id}"
+
+        self.client.force_authenticate(admin)
+        archive = self.client.patch(
+            f"/api/products/{self.latte.id}/", {"is_archived": True}, format="json",
+        )
+        self.assertEqual(archive.status_code, 200, archive.data)
+        self.assertTrue(archive.data["is_archived"])
+        self.assertEqual(RecipeItem.objects.get(variant=self.latte_v).quantity, Decimal("18"))
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.post("/api/orders/place/", cart, format="json").status_code, 400)
+
+        self.client.force_authenticate(self.waiter)
+        for _ in range(2):
+            ready = self.client.patch(f"{url}/work_status/", {"status": "ready"}, format="json")
+            self.assertEqual(ready.status_code, 200, ready.data)
+            self.assertEqual(ready.data["items"][0]["product_name"], "Латте")
+        beans.refresh_from_db()
+        self.assertEqual(beans.quantity, Decimal("128"))
+        self.assertEqual(beans.movements.get(kind=StockMovement.Kind.SALE).delta, Decimal("-72"))
+        closed = self.client.post(f"{url}/close/", {"method": "cash"}, format="json")
+        self.assertEqual(closed.status_code, 200, closed.data)
+        self.assertEqual(closed.data["status"], Order.Status.PAID)
+
+        self.client.force_authenticate(admin)
+        day = timezone.localdate().isoformat()
+        sales_url = f"/api/orders/sales/?start={day}&end={day}"
+        sales = self.client.get(sales_url).data
+        self.assertEqual(sales["rows"][0]["name"], "Латте")
+        self.assertEqual(sales["totals"]["quantity"], 2)
+        self.assertEqual(sales["totals"]["amount"], Decimal("600"))
+        dashboard = self.client.get("/api/dashboard/?period=today").data
+        self.assertEqual(dashboard["current"]["revenue"], Decimal("600"))
+        self.assertEqual(dashboard["top"][0]["name"], "Латте")
+
+        refund = self.client.post(f"{url}/refund/", {"return_to_stock": True}, format="json")
+        self.assertEqual(refund.status_code, 200, refund.data)
+        self.assertEqual(refund.data["status"], Order.Status.REFUNDED)
+        beans.refresh_from_db()
+        self.assertEqual(beans.quantity, Decimal("200"))
+        self.assertEqual(beans.movements.get(kind=StockMovement.Kind.RETURN).delta, Decimal("72"))
+        sales = self.client.get(sales_url).data
+        self.assertEqual(sales["totals"]["amount"], Decimal("600"))
+        self.assertEqual(sales["totals"]["returned_quantity"], 2)
+        self.assertEqual(sales["totals"]["returned_amount"], Decimal("600"))
+        self.assertEqual(
+            self.client.get("/api/dashboard/?period=today").data["current"]["revenue"],
+            Decimal("0"),
+        )
 
     def test_counter_ignores_table_from_qr(self):
         """У будки столов нет — даже если стол пришёл в запросе."""

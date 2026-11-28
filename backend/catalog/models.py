@@ -62,6 +62,7 @@ class Product(TenantModel):
         editable=False, max_length=200
     )
     is_available = models.BooleanField("В наличии", default=True)
+    is_archived = models.BooleanField("В архиве", default=False, editable=False)
     sort_order = models.PositiveIntegerField("Порядок сортировки", default=0)
     # Фото нарисовано нейросетью, а не снято. Меню показывает по нему
     # подпись «иллюстрация»: гость вправе знать, что перед ним не снимок

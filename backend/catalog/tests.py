@@ -14,6 +14,7 @@ from rest_framework.test import APITestCase
 from core.images import GeneratedImage
 from core.llm import LLMError
 from orders.models import Order, OrderItem
+from orders.services import OrderError, _resolve_variant
 from users.models import User
 
 from .image_ai import build_prompt, collect_references, run_generation
@@ -146,17 +147,55 @@ class ProductCrudTests(CatalogAdminBase):
         self.assertEqual(res.status_code, 204)
         self.assertFalse(Product.objects.filter(pk=self.latte.pk).exists())
 
-    def test_product_in_order_cannot_be_deleted(self):
-        """История заказов важнее: вместо 500 объясняем и подсказываем выход."""
+    def test_product_in_order_can_be_archived_and_restored(self):
         order = Order.objects.create(status=Order.Status.OPEN, table="5")
-        OrderItem.objects.create(
+        item = OrderItem.objects.create(
             order=order, variant=self.latte_v, quantity=1, unit_price=Decimal("240")
         )
+        url = f"/api/products/{self.latte.id}/"
         self.auth(self.admin)
-        res = self.client.delete(f"/api/products/{self.latte.id}/")
+        card = next(p for p in self.client.get("/api/products/").data if p["id"] == self.latte.id)
+        self.assertTrue(card["has_orders"])
+        res = self.client.delete(url)
         self.assertEqual(res.status_code, 409)
-        self.assertIn("В меню", res.data["detail"])
-        self.assertTrue(Product.objects.filter(pk=self.latte.pk).exists())
+        self.assertIn("архив", res.data["detail"])
+
+        res = self.client.patch(url, {"is_archived": True}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data["is_archived"])
+        self.assertFalse(res.data["is_available"])
+        self.assertNotIn(self.latte.id, [p["id"] for p in self.client.get("/api/products/").data])
+        cards = self.client.get("/api/products/?include_archived=1").data
+        self.assertTrue(next(p for p in cards if p["id"] == self.latte.id)["is_archived"])
+        with self.assertRaises(OrderError):
+            _resolve_variant({"variant": self.latte_v.id})
+        item.refresh_from_db()
+        self.assertEqual(item.variant.product_id, self.latte.id)
+        self.assertEqual(item.unit_price, Decimal("240"))
+        self.assertFalse(
+            self.client.patch(url, {"is_available": True}, format="json").data["is_available"]
+        )
+        updated = self.client.put(
+            url, {"category": self.cat.id, "name": "Латте", "is_available": "true"},
+            format="multipart",
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertTrue(updated.data["is_archived"])
+        self.assertFalse(updated.data["is_available"])
+
+        self.client.credentials()
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertNotIn(
+            self.latte.id,
+            [p["id"] for p in self.client.get("/api/products/?include_archived=1").data],
+        )
+
+        self.auth(self.admin)
+        restored = self.client.patch(url, {"is_archived": False}, format="json")
+        self.assertEqual(restored.status_code, 200)
+        self.assertFalse(restored.data["is_archived"])
+        self.assertFalse(restored.data["is_available"])
+        self.assertIn(self.latte.id, [p["id"] for p in self.client.get("/api/products/").data])
 
     def test_waiter_cannot_edit_catalog(self):
         self.auth(self.waiter)

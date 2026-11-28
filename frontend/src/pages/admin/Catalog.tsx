@@ -102,7 +102,7 @@ const emptyCategory = (): CategoryDraft => ({
 
 export default function Catalog() {
   const notify = useToast();
-  const [tab, setTab] = useState<"menu" | "options">("menu");
+  const [tab, setTab] = useState<"menu" | "archive" | "options">("menu");
   const [cats, setCats] = useState<Category[]>([]);
   const [items, setItems] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
@@ -110,7 +110,7 @@ export default function Catalog() {
   const [pDraft, setPDraft] = useState<ProductDraft | null>(null);
   const [cDraft, setCDraft] = useState<CategoryDraft | null>(null);
   const [saving, setSaving] = useState(false);
-  const [delProduct, setDelProduct] = useState<number | null>(null);
+  const [delProduct, setDelProduct] = useState<{ id: number; archive: boolean } | null>(null);
   const [delCategory, setDelCategory] = useState<number | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
   // Студия фото: какие блюда рисуем и как это подписать в шапке.
@@ -127,7 +127,7 @@ export default function Catalog() {
     try {
       const [c, p] = await Promise.all([
         get<Category[]>("/categories/"),
-        get<Product[]>("/products/"),
+        get<Product[]>("/products/?include_archived=1"),
       ]);
       setCats(c);
       setItems(p);
@@ -146,14 +146,19 @@ export default function Catalog() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const byCat = useMemo(() => {
-    const m = new Map<number, Product[]>();
+  const { byCat, archived } = useMemo(() => {
+    const byCat = new Map<number, Product[]>();
+    const archived: Product[] = [];
     for (const p of items) {
-      const list = m.get(p.category) ?? [];
+      if (p.is_archived) {
+        archived.push(p);
+        continue;
+      }
+      const list = byCat.get(p.category) ?? [];
       list.push(p);
-      m.set(p.category, list);
+      byCat.set(p.category, list);
     }
-    return m;
+    return { byCat, archived };
   }, [items]);
 
   const toggleCat = (id: number) =>
@@ -232,8 +237,28 @@ export default function Catalog() {
       setDelProduct(null);
       await load();
     } catch (e) {
-      // 409 — товар в заказах; текст с подсказкой приходит с сервера
-      notify(e instanceof ApiError ? e.message : "Не удалось удалить", "bad");
+      if (e instanceof ApiError && e.status === 409) {
+        setDelProduct({ id, archive: true });
+      } else {
+        notify(e instanceof ApiError ? e.message : "Не удалось удалить", "bad");
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function setProductArchived(id: number, archive: boolean) {
+    setBusy(id);
+    try {
+      const product = await patch<Product>(`/products/${id}/`, {
+        is_archived: archive,
+        is_available: false,
+      });
+      setItems((current) => current.map((p) => p.id === id ? { ...p, ...product } : p));
+      setDelProduct(null);
+      notify(archive ? "Блюдо отправлено в архив" : "Блюдо возвращено в каталог", "ok");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Не удалось сохранить", "bad");
     } finally {
       setBusy(null);
     }
@@ -329,7 +354,7 @@ export default function Catalog() {
       <p className="muted subtitle">
         {loading
           ? "Загрузка…"
-          : `Меню заведения · ${cats.length} категорий · ${items.length} блюд`}
+          : `Меню заведения · ${cats.length} категорий · ${items.length - archived.length} блюд`}
       </p>
 
       {/* Опции живут рядом с меню, но отдельной вкладкой: набор общий на
@@ -342,6 +367,12 @@ export default function Catalog() {
           <Icon name="bowl" size={16} /> Меню
         </button>
         <button
+          className={"navlink" + (tab === "archive" ? " active" : "")}
+          onClick={() => setTab("archive")}
+        >
+          <Icon name="box" size={16} /> Архив
+        </button>
+        <button
           className={"navlink" + (tab === "options" ? " active" : "")}
           onClick={() => setTab("options")}
         >
@@ -350,6 +381,26 @@ export default function Catalog() {
       </div>
 
       {tab === "options" && <Modifiers />}
+      {tab === "archive" && !loading && (
+        <div className="card mt-4 stack">
+          {archived.length === 0 && <p className="muted m-0">В архиве пока нет блюд.</p>}
+          {archived.map((p) => (
+            <div key={p.id} className="row">
+              <div className="row-body">
+                <strong>{p.name}</strong>
+                <span className="muted">{p.category_name}</span>
+              </div>
+              <button
+                className="btn sm ghost"
+                disabled={busy !== null}
+                onClick={() => setProductArchived(p.id, false)}
+              >
+                Вернуть в каталог
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {tab === "menu" && (
       <>
 
@@ -418,6 +469,7 @@ export default function Catalog() {
                   </button>
                   <button
                     className="icon-btn danger"
+                    disabled={busy !== null}
                     aria-label="Удалить категорию"
                     title="Удалить категорию"
                     onClick={() => { setDelCategory(c.id); setDelProduct(null); }}
@@ -436,7 +488,7 @@ export default function Catalog() {
                     </button>
                     <button
                       className="btn sm danger"
-                      disabled={busy === c.id}
+                      disabled={busy !== null}
                       onClick={() => removeCategory(c.id)}
                     >
                       <Icon name="trash" size={15} /> Удалить
@@ -491,7 +543,7 @@ export default function Catalog() {
                               <button
                                 key={v.id}
                                 className={"btn sm" + (v.is_stopped ? " danger" : " ghost")}
-                                disabled={busy === p.id}
+                                disabled={busy !== null}
                                 title={
                                   v.label
                                     ? `Временно закончился объём ${v.label}`
@@ -525,28 +577,43 @@ export default function Catalog() {
                           </button>
                           <button
                             className="icon-btn danger"
+                            disabled={busy !== null}
                             aria-label="Удалить блюдо"
                             title="Удалить блюдо"
-                            onClick={() => { setDelProduct(p.id); setDelCategory(null); }}
+                            onClick={() => {
+                              setDelProduct({ id: p.id, archive: Boolean(p.has_orders) });
+                              setDelCategory(null);
+                            }}
                           >
                             <Icon name="trash" size={16} />
                           </button>
                         </div>
 
-                        {delProduct === p.id && (
+                        {delProduct?.id === p.id && (
                           <div className="row indent">
                             <span className="muted" style={{ flex: 1, minWidth: 0 }}>
-                              Удалить «{p.name}» из меню?
+                              {delProduct.archive
+                                ? p.has_orders
+                                  ? `«${p.name}» есть в заказах. Архив скроет блюдо из меню и сохранит историю.`
+                                  : `«${p.name}» используется в заказах или настройках. Отправить в архив?`
+                                : `Удалить «${p.name}» навсегда?`}
                             </span>
-                            <button className="btn sm ghost" onClick={() => setDelProduct(null)}>
+                            <button
+                              className="btn sm ghost"
+                              disabled={busy !== null}
+                              onClick={() => setDelProduct(null)}
+                            >
                               Отмена
                             </button>
                             <button
-                              className="btn sm danger"
-                              disabled={busy === p.id}
-                              onClick={() => removeProduct(p.id)}
+                              className={delProduct.archive ? "btn sm" : "btn sm danger"}
+                              disabled={busy !== null}
+                              onClick={() =>
+                                delProduct.archive ? setProductArchived(p.id, true) : removeProduct(p.id)
+                              }
                             >
-                              <Icon name="trash" size={15} /> Удалить
+                              <Icon name={delProduct.archive ? "box" : "trash"} size={15} />
+                              {delProduct.archive ? "В архив" : "Удалить"}
                             </button>
                           </div>
                         )}

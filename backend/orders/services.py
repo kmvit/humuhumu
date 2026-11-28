@@ -24,7 +24,7 @@ def _resolve_variant(line: dict) -> ProductVariant:
     цена совместимости на переходный период.
     """
     qs = ProductVariant.objects.filter(
-        is_active=True, product__is_available=True
+        is_active=True, product__is_available=True, product__is_archived=False
     ).select_related("product")
     if line.get("variant"):
         variant = qs.filter(pk=line["variant"]).first()

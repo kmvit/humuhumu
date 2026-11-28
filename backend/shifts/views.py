@@ -759,7 +759,7 @@ class ShiftViewSet(viewsets.ViewSet):
                         if v.is_active and v.label
                     ],
                 }
-                for p in Product.objects.filter(is_available=True)
+                for p in Product.objects.filter(is_available=True, is_archived=False)
                 .prefetch_related("variants")
                 .order_by("name")
             ]
