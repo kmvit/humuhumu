@@ -278,7 +278,7 @@ class KassaSettingsView(APIView):
         from .providers import NONE, get_provider, kassa_available, kassas
 
         site = SiteSettings.load()
-        chosen = site.kassa != NONE
+        chosen = site.kassa not in (NONE, SiteSettings.Kassa.EVOTOR)
         provider = get_provider(site.kassa) if chosen else None
         return {
             "provider": site.kassa,

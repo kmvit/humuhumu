@@ -6,6 +6,7 @@
 окна, — и что пересчёт не оставляет на кассе заказ со старой ценой.
 """
 from decimal import Decimal
+from django.utils import timezone
 
 from core.models import SiteSettings
 from datetime import timedelta
@@ -150,6 +151,34 @@ class RepriceOnKassaTests(BonusKassaBase):
             Payment.objects.get(order=self.order, status=Payment.Status.PENDING).amount,
             Decimal("380"),
         )
+
+    def test_470_order_with_215_bonuses_can_be_paid_once(self):
+        # The incident: first sent at full price, then bonuses applied.
+        from payments.services import settle_order, start_terminal_payment
+
+        self.order.items.update(unit_price=Decimal("235"))
+        self.order.recalc_total()
+        self.order.save(update_fields=["total"])
+        start_terminal_payment(self.order)
+        LoyaltyMember.objects.filter(pk=self.member.pk).update(balance=Decimal("215"))
+        response = self.redeem(215)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["resent_to_kassa"])
+        live = Payment.objects.get(order=self.order, status=Payment.Status.PENDING)
+        self.assertEqual(live.amount, Decimal("255"))
+        self.assertEqual(len(self.aqsi.orders), 1)
+        sent = self.aqsi.orders[live.external_id]
+        self.assertEqual(sent["content"]["discountMoney"], 215.0)
+        self.order.refresh_from_db()
+        self.assertEqual(start_terminal_payment(self.order).pk, live.pk)
+        self.aqsi.paid(live.external_id)
+        Payment.objects.filter(pk=live.pk).update(updated_at=timezone.now() - timedelta(minutes=1))
+        settle_order(self.order)
+        self.order.refresh_from_db()
+        self.assertIsNotNone(self.order.paid_at)
+        self.assertEqual(Payment.objects.filter(order=self.order, status=Payment.Status.SUCCEEDED).count(), 1)
+        self.member.refresh_from_db()
+        self.assertFalse(self.member.transactions.filter(order=self.order, type="return").exists())
 
     def test_already_paid_on_kassa_is_refused(self):
         self.aqsi.paid(Payment.objects.get(order=self.order).external_id)

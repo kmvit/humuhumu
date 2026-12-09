@@ -7,11 +7,13 @@ export default function Modal({
   onClose,
   variant = "center",
   head,
+  label,
   children,
 }: {
   onClose: () => void;
   variant?: "center" | "sheet";
   head?: ReactNode;
+  label?: string;
   children: ReactNode;
 }) {
   useEffect(() => {
@@ -27,6 +29,7 @@ export default function Modal({
       className={"modal" + (variant === "sheet" ? " sheet" : "")}
       role="dialog"
       aria-modal="true"
+      aria-label={label}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

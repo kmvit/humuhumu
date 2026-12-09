@@ -14,6 +14,7 @@ from catalog.models import ProductVariant
 from core.plans import RequiresInventory
 from users.permissions import IsWarehouseOrAdmin
 
+from .files import download_scan_image
 from .models import (
     PurchaseLine,
     PurchaseList,
@@ -303,6 +304,10 @@ class ReceiptScanViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_402_PAYMENT_REQUIRED,
             )
         return super().create(request, *args, **kwargs)
+
+    @action(detail=True, methods=["get"])
+    def image(self, request, pk=None):
+        return download_scan_image(self.get_object())
 
     def perform_create(self, serializer):
         # Сохраняем фото и распознаём. По умолчанию синхронно в запросе — в

@@ -24,6 +24,7 @@ class Line:
     name: str
     quantity: int
     price: Decimal
+    service: bool = False
 
     @property
     def total(self) -> Decimal:
@@ -52,6 +53,8 @@ def lines(order, amount: Decimal) -> list[Line]:
         if qty > 0 and unit > 0:
             gross.append((name[:128], qty, unit))
 
+    delivery_fee = order.delivery_charge
+    amount -= delivery_fee
     total = sum((unit * qty for _, qty, unit in gross), start=Decimal("0"))
     if not gross or amount <= 0 or amount > total:
         raise ValueError(f"Сумма чека {total} не сходится с оплатой {amount}")
@@ -77,6 +80,8 @@ def lines(order, amount: Decimal) -> list[Line]:
             if qty > 1:
                 result.append(Line(name, qty - 1, price))
             result.append(Line(name, 1, line_sum - price * (qty - 1)))
+    if delivery_fee:
+        result.append(Line("Доставка", 1, delivery_fee, service=True))
     return result
 
 

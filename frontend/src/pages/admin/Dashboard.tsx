@@ -25,14 +25,14 @@ const PERIOD_KEY = "dash_period";
 // Копейки в сводке не нужны и только удлиняют семизначные суммы
 const rub = (v: string | number) => Math.round(Number(v)).toLocaleString("ru") + " ₽";
 
-function loadPeriod(): DashPeriod {
+function loadPeriod(): DashPeriod | null {
   try {
     const v = localStorage.getItem(PERIOD_KEY);
     if (v === "today" || v === "week" || v === "month") return v;
   } catch {
-    /* приватный режим — просто сегодня */
+    /* без сохранённого периода используем значение по умолчанию */
   }
-  return "today";
+  return null;
 }
 
 /** Изменение к прошлому окну. Без базы сравнивать не с чем — молчим. */
@@ -255,18 +255,25 @@ const ATTENTION_ICON: Record<string, IconName> = {
 };
 
 export default function Dashboard() {
-  const [period, setPeriod] = useState<DashPeriod>(loadPeriod);
+  const site = useSite();
+  const isDemo = Boolean(site?.demo_access?.length);
+  const [selectedPeriod, setSelectedPeriod] = useState(loadPeriod);
+  const period = selectedPeriod ?? (isDemo ? "month" : "today");
   const [data, setData] = useState<Data | null>(null);
   const [failed, setFailed] = useState(false);
   // после переключения паузы блок «внимание» должен обновиться сразу
   const [reload, setReload] = useState(0);
 
-  useEffect(() => {
+  function selectPeriod(next: DashPeriod) {
+    setSelectedPeriod(next);
     try {
-      localStorage.setItem(PERIOD_KEY, period);
+      localStorage.setItem(PERIOD_KEY, next);
     } catch {
-      /* не запомнили — не страшно */
+      /* выбор действует до перезагрузки */
     }
+  }
+
+  useEffect(() => {
     let alive = true;
     const load = () =>
       get<Data>(`/dashboard/?period=${period}`)
@@ -312,7 +319,7 @@ export default function Dashboard() {
             role="tab"
             aria-selected={period === p.key}
             className={"navlink" + (period === p.key ? " active" : "")}
-            onClick={() => setPeriod(p.key)}
+            onClick={() => selectPeriod(p.key)}
           >
             {p.label}
           </button>

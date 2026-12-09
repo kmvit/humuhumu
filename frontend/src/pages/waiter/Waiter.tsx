@@ -1,3 +1,4 @@
+import Hall from "../Hall";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { get, patch, post, ApiError } from "../../api";
 import { useToast } from "../../components/ui/Toast";
@@ -11,6 +12,7 @@ import Modal from "../../components/ui/Modal";
 import Stepper from "../../components/ui/Stepper";
 import BonusPanel from "./BonusPanel";
 import { useSite, useFeature } from "../../site";
+import TabletPaymentStatus from "../counter/TabletPaymentStatus";
 
 const STATUS_LABEL: Record<StationStatus, string> = {
   new: "новый",
@@ -60,6 +62,7 @@ export default function Waiter() {
   const [moveSel, setMoveSel] = useState<Set<number>>(new Set());
   const [busyMove, setBusyMove] = useState<number | null>(null);
   const [busyClose, setBusyClose] = useState<number | null>(null);
+  const [requestingPayment, setRequestingPayment] = useState<number | null>(null);
   // какой счёт сейчас на выборе способа оплаты: id заказа или "table" (весь стол)
   const [payFor, setPayFor] = useState<number | "table" | null>(null);
   const [busyServe, setBusyServe] = useState<string | null>(null);
@@ -238,7 +241,7 @@ export default function Waiter() {
     for (const o of list)
       for (const it of o.items) {
         const g = it.guest ?? 0;
-        map.set(g, (map.get(g) ?? 0) + Number(it.unit_price) * it.quantity);
+        map.set(g, (map.get(g) ?? 0) + Number(it.subtotal));
       }
     return [...map.entries()].sort((a, b) => a[0] - b[0]);
   };
@@ -260,6 +263,18 @@ export default function Waiter() {
       await reload();
     } finally {
       setBusyClose(null);
+    }
+  }
+
+  async function requestPayment(order: Order) {
+    setRequestingPayment(order.id);
+    try {
+      await post(`/orders/${order.id}/payment-request/`, order.payment_request ? { replace: order.payment_request.id } : {});
+      await reload();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Обновите заказ, чтобы проверить запрос расчёта.", "bad");
+    } finally {
+      setRequestingPayment(null);
     }
   }
 
@@ -579,6 +594,7 @@ export default function Waiter() {
         </div>
       )}
 
+      <Hall orders={byTable} select={setSelected}>
       <div className="grid tiles mt-4">
         {tables.map((t) => {
           const os = byTable[t] ?? [];
@@ -610,6 +626,7 @@ export default function Waiter() {
         })}
       </div>
 
+      </Hall>
       {selected && (
         <Modal
           onClose={() => setSelected(null)}
@@ -854,7 +871,23 @@ export default function Waiter() {
                   )}
 
                   {/* оплата: ожидание терминала / выбор способа / кнопка закрытия */}
-                  {o.status === "awaiting" ? (
+                  {o.tablet_payment_state ? (
+                    <div className="rule-top mt-3">
+                      {o.payment_request?.state === "waiting" ? (
+                        <p className="muted sm mt-2" role="status">
+                          Ждёт главного планшета · {Number(o.payment_request.amount).toLocaleString("ru")} ₽
+                        </p>
+                      ) : o.payment_request?.state === "stale" ? (
+                        <p className="muted sm mt-2" role="status">Заказ изменился. Запросите расчёт заново.</p>
+                      ) : <TabletPaymentStatus state={o.tablet_payment_state} />}
+                      {o.status === "open" && !o.paid_at && !o.payment_pending &&
+                        (!o.payment_request || ["stale", "declined"].includes(o.payment_request.state)) && (
+                        <button className="btn sm mt-2" disabled={requestingPayment !== null} onClick={() => requestPayment(o)}>
+                          {o.payment_request ? "Обновить запрос расчёта" : "Запросить расчёт"}
+                        </button>
+                      )}
+                    </div>
+                  ) : o.status === "awaiting" ? (
                     <div className="rule-top mt-3">
                       <div className="inline">
                         <span className="spin" style={{ display: "inline-flex", color: "var(--brand)" }}>
@@ -957,7 +990,7 @@ export default function Waiter() {
               <button className="btn sm" onClick={() => setComposeFor(selected)}>
                 <Icon name="plus" size={16} /> Новый заказ
               </button>
-              {selOrders.length > 1 && (
+              {selOrders.length > 1 && !selOrders.some((o) => o.tablet_payment_state) && (
                 <button
                   className="btn sm ghost"
                   onClick={() => setPayFor("table")}

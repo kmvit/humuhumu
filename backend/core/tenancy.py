@@ -50,18 +50,13 @@ def current_organization():
     Порядок: явно заданное (middleware по домену или organization_context)
     → единственное в базе → ошибка, если их несколько.
 
-    Возвращает None только на пустой базе (между миграциями): тогда
-    менеджер не фильтрует, иначе migrate и loaddata не отработали бы.
+    Возвращает None, если таблица организаций пуста. Ошибки базы передаёт вызывающему коду.
     """
     org = _current.get()
     if org is not None:
         return org
     Organization = apps.get_model("core", "Organization")
-    try:
-        first_two = list(Organization.objects.order_by("pk")[:2])
-    except Exception:
-        # таблиц ещё нет (первый migrate) — заведений тоже нет
-        return None
+    first_two = list(Organization.objects.order_by("pk")[:2])
     if not first_two:
         return None
     if len(first_two) > 1:
@@ -172,7 +167,7 @@ class TenantManager(models.Manager.from_queryset(TenantQuerySet)):
     def get_queryset(self):
         qs = super().get_queryset()
         org = current_organization()
-        return qs.filter(organization=org) if org is not None else qs
+        return qs.filter(organization=org) if org is not None else qs.none()
 
 
 class TenantMixin(models.Model):

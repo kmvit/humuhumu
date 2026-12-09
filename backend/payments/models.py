@@ -67,6 +67,8 @@ class Payment(TenantModel):
     external_id = models.CharField(
         "ID у провайдера", max_length=128, null=True, blank=True
     )
+    checkout_url = models.TextField("Ссылка банка на оплату", blank=True, default="", db_default="", editable=False)
+    review_reason = models.CharField("Причина сверки", max_length=160, blank=True, default="", db_default="", editable=False)
     fiscal_receipt = models.CharField("Фискальный чек", max_length=64, blank=True, default="")
     # Что касса сказала об оплате — для возврата через неё же. Без номера
     # слипа касса не поймёт, какой платёж вернуть на карту, а взять его

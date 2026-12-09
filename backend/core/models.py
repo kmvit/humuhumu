@@ -1,6 +1,6 @@
 from django.db import models
 
-from .tenancy import TenantMixin, tenant_upload_to
+from .tenancy import TenantMixin, TenantModel, tenant_upload_to
 
 
 class Organization(models.Model):
@@ -218,6 +218,7 @@ class SiteSettings(TenantMixin):
     class Kassa(models.TextChoices):
         NONE = "none", "Нет — оплату отмечает сотрудник"
         AQSI = "aqsi", "aQsi (смарт-касса Т-Банка)"
+        EVOTOR = "evotor_cloud", "Эвотор"
 
     # Касса заведения, на которую уходит заказ «Оплатить на кассе». Отдельно
     # от эквайринга: онлайн-оплата и касса у окна — разные договоры и
@@ -373,3 +374,40 @@ class LicenseState(TenantMixin):
 
         obj, _ = cls.objects.get_or_create(organization=current_organization())
         return obj
+
+
+class TabletBinding(TenantModel):
+    """Последняя запись точки определяет привязку. Пустой ключ означает отзыв."""
+
+    generation = models.PositiveBigIntegerField()
+    public_key = models.CharField(max_length=160, blank=True)
+    actor_id = models.PositiveBigIntegerField()
+    action = models.CharField(max_length=12)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["organization", "generation"], name="tablet_org_generation")
+        ]
+
+
+class Workplace(TenantModel):
+    class Purpose(models.TextChoices):
+        ORDERS = "orders", "Заказы и расчёт"
+        KITCHEN = "kitchen", "Кухня"
+        BAR = "bar", "Бар"
+
+    name = models.CharField(max_length=60)
+    purpose = models.CharField(max_length=8, choices=Purpose.choices)
+    invite_digest = models.CharField(max_length=64, null=True, unique=True)
+    invite_expires_at = models.DateTimeField(null=True)
+    public_key = models.CharField(max_length=160, null=True)
+    paired_at = models.DateTimeField(null=True)
+    revoked_at = models.DateTimeField(null=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["organization", "public_key"],
+                                    condition=models.Q(public_key__isnull=False, revoked_at__isnull=True),
+                                    name="one_active_workplace_per_tablet"),
+        ]

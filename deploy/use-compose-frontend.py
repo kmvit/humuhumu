@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Serve the shared frontend from the Compose web service."""
 
+import argparse
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -55,13 +57,40 @@ def reload_nginx():
     subprocess.run(["systemctl", "reload", "nginx"], check=True)
 
 
+def shared_orders(config):
+    if "18766" not in config and "location ^~ /api/orders/" not in config:
+        return config
+    pattern = (
+        r"(?m)^    location \^~ /api/orders/ \{\n"
+        r"        proxy_pass http://127\.0\.0\.1:18766;\n"
+        r"        proxy_set_header Host \$host;\n"
+        r"(?:        proxy_set_header X-Real-IP \$remote_addr;\n)?"
+        r"        proxy_set_header X-Forwarded-Proto https;\n"
+        r"        proxy_read_timeout 30s;\n    \}\n"
+    )
+    updated, count = re.subn(pattern, "", config)
+    if count != 1 or "18766" in updated or "location ~ ^/(api|admin|static|media)/" not in updated:
+        raise ValueError("Не удалось однозначно определить маршруты заказов")
+    return updated
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--shared-orders", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
     changes = {}
     for path in VHOSTS:
         current = path.read_text(encoding="utf-8")
         updated = replacement(current)
+        if args.shared_orders:
+            updated = shared_orders(updated)
         if updated != current:
             changes[path] = (current, updated)
+
+    if args.check:
+        print("Изменится конфигураций:", len(changes))
+        return
 
     for path in changes:
         with tempfile.NamedTemporaryFile(

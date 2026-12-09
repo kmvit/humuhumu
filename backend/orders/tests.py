@@ -385,6 +385,25 @@ class MoveItemsTests(OrderFlowBase):
             format="json",
         )
 
+    def test_prepaid_orders_keep_items_and_total(self):
+        order = self.create_order("5")
+        target = self.create_order("7", lines=1)
+        target.paid_at = timezone.now()
+        target.save(update_fields=["paid_at"])
+        item = order.items.first()
+        self.assertEqual(self.move(order, "7", [item.pk]).status_code, 409)
+        order.paid_at = timezone.now()
+        order.save(update_fields=["paid_at"])
+        self.assertEqual(self.move(order, "8", [item.pk]).status_code, 409)
+        response = self.client.patch(f"/api/orders/{order.pk}/item_qty/",
+                                     {"item_id": item.pk, "quantity": 2}, format="json")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.client.patch(f"/api/orders/{order.pk}/", {"total": 1}).status_code, 400)
+        order.refresh_from_db()
+        target.refresh_from_db()
+        self.assertEqual((order.items.count(), order.total), (2, Decimal("480")))
+        self.assertEqual((target.items.count(), target.total), (1, Decimal("240")))
+
     def test_subset_moves_to_new_order_on_free_table(self):
         order = self.create_order("5")
         moved, kept = order.items.all()
@@ -914,6 +933,8 @@ class PrepayCounterTests(OrderFlowBase):
         self.pay(order)
         self.auth(self.waiter)
 
+        self.assertEqual(self.client.post(f"/api/orders/{order.id}/close/").status_code, 409)
+        order.items.update(status=Order.StationStatus.READY)
         self.client.post(f"/api/orders/{order.id}/close/", {"pay_method": "cash"}, format="json")
 
         order.refresh_from_db()
@@ -1005,3 +1026,308 @@ class PrepayCounterTests(OrderFlowBase):
         order = Order.objects.get()
         self.assertEqual(order.status, Order.Status.OPEN)
         self.assertEqual(order.daily_number, 1)
+
+
+class TabletOrderCreateTests(OrderFlowBase):
+    def setUp(self):
+        super().setUp()
+        from uuid import uuid4
+
+        self.client.force_authenticate(self.waiter)
+        self.payload = {
+            "tablet_request_id": str(uuid4()),
+            "items": [{"variant": self.latte_v.pk, "quantity": 2}],
+            "comment": "Тест планшета",
+        }
+
+    def send(self):
+        return self.client.post("/api/orders/tablet-create/", self.payload, format="json")
+
+    def test_counter_retries_return_one_order_on_the_board(self):
+        self.set_mode("counter")
+        first = self.send()
+        self.assertEqual(first.status_code, 201, first.data)
+        again = self.send()
+        self.assertEqual(again.status_code, 200, again.data)
+        self.assertEqual(first.data["id"], again.data["id"])
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(first.data["table"], "")
+        self.assertIsNotNone(first.data["daily_number"])
+        board = self.client.get("/api/orders/?status=open")
+        self.assertIn(first.data["id"], [row["id"] for row in board.data])
+
+    def test_hall_requires_active_table_and_saves_performer(self):
+        from .models import Table
+
+        self.set_mode("hall")
+        self.payload["table"] = "12"
+        self.assertEqual(self.send().status_code, 400)
+        Table.objects.create(name="12")
+        performer = User.objects.create_user(username="performer", role=User.Role.BAR)
+        self.payload["performer"] = performer.pk
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data["table"], "12")
+        self.assertEqual(created.data["performer"], performer.pk)
+
+    def test_tablet_hall_keeps_guest_numbers_on_create_and_addition(self):
+        from uuid import uuid4
+
+        from .models import Table
+
+        self.set_mode("hall")
+        Table.objects.create(name="12")
+        self.payload["table"] = "12"
+        line = {"variant": self.latte_v.pk, "quantity": 1}
+        self.payload["items"] = [dict(line, guest=guest) for guest in (None, 1, 2)]
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertCountEqual([row["guest"] for row in created.data["items"]], [None, 1, 2])
+        payload = {"tablet_request_id": str(uuid4()), "items": [dict(line, guest=2, quantity=2)]}
+        url = f"/api/orders/{created.data['id']}/tablet-add-items/"
+        for _ in range(2):
+            added = self.client.post(url, payload, format="json")
+            self.assertEqual(added.status_code, 200, added.data)
+            self.assertCountEqual(
+                [(row["guest"], row["quantity"]) for row in added.data["items"]],
+                [(None, 1), (1, 1), (2, 1), (2, 2)],
+            )
+            self.assertEqual(added.data["total"], "1200.00")
+
+    def test_tablet_counter_rejects_table_and_guest_numbers(self):
+        self.set_mode("counter")
+        self.payload["table"] = "12"
+        self.assertEqual(self.send().status_code, 400)
+        del self.payload["table"]
+        self.payload["items"][0]["guest"] = 1
+        self.assertEqual(self.send().status_code, 400)
+        del self.payload["items"][0]["guest"]
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+
+        self.payload["items"][0]["guest"] = 1
+        result = self.client.post(
+            f"/api/orders/{created.data['id']}/tablet-add-items/", self.payload, format="json",
+        )
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(Order.objects.get().items.count(), 1)
+
+    def test_tablet_addition_retries_do_not_add_items_twice(self):
+        from uuid import uuid4
+
+        self.set_mode("counter")
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+        order_id = created.data["id"]
+        payload = {
+            "tablet_request_id": str(uuid4()),
+            "items": [{"variant": self.latte_v.pk, "quantity": 1}],
+        }
+        url = f"/api/orders/{order_id}/tablet-add-items/"
+        first = self.client.post(url, payload, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data["total"], "720.00")
+        again = self.client.post(url, payload, format="json")
+        self.assertEqual(again.status_code, 200, again.data)
+        self.assertEqual(again.data["total"], "720.00")
+        self.assertEqual(sum(row["quantity"] for row in again.data["items"]), 3)
+
+    def test_tablet_counter_transitions_and_issuance(self):
+        self.set_mode("counter")
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+        order_id = created.data["id"]
+        url = f"/api/orders/{order_id}"
+        handout = {"pay_method": "cash", "require_ready": True}
+        blocked = self.client.post(f"{url}/close/", handout, format="json")
+        self.assertEqual(blocked.status_code, 409)
+        for expected, stage in (("new", "in_progress"), ("in_progress", "ready")):
+            moved = self.client.patch(f"{url}/work_status/", {
+                "expected_status": expected, "status": stage,
+            }, format="json")
+            self.assertEqual(moved.status_code, 200, moved.data)
+            self.assertTrue(all(item["status"] == stage for item in moved.data["items"]))
+        stale = self.client.patch(f"{url}/work_status/", {
+            "expected_status": "new", "status": "in_progress",
+        }, format="json")
+        self.assertEqual(stale.status_code, 409, stale.data)
+        closed = self.client.post(f"{url}/close/", handout, format="json")
+        self.assertEqual(closed.status_code, 200, closed.data)
+        self.assertEqual(closed.data["status"], "paid")
+        self.assertEqual(self.client.post(f"{url}/close/", handout, format="json").status_code, 400)
+        self.assertEqual(Payment.objects.filter(order_id=order_id).count(), 1)
+        self.assertNotIn(order_id, [row["id"] for row in self.client.get("/api/orders/?status=open").data])
+        self.assertIn(order_id, [
+            row["id"] for row in self.client.get("/api/orders/?status=paid&closed=today").data
+        ])
+
+
+    def test_tablet_hall_reopens_one_station_after_addition_and_issues_current_order(self):
+        from uuid import uuid4
+
+        from .models import Table
+
+        self.set_mode("hall")
+        site = SiteSettings.load()
+        site.plan = SiteSettings.Plan.HALL
+        site.item_remove_code = "1717"
+        site.save(update_fields=["plan", "item_remove_code"])
+        Table.objects.create(name="12")
+        kitchen = Category.objects.create(name="Кухня", station=Category.Station.KITCHEN)
+        omelette = Product.objects.create(name="Омлет", category=kitchen)
+        meal = ProductVariant.objects.create(product=omelette, price=Decimal("350"))
+        cook = User.objects.create_user("cook17", role=User.Role.COOK)
+        bar = User.objects.create_user("bar17", role=User.Role.BAR)
+        self.payload.update(table="12", items=[
+            {"variant": meal.pk, "quantity": 1, "guest": 1},
+            {"variant": self.latte_v.pk, "quantity": 1, "guest": 2},
+        ])
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+        order_id = created.data["id"]
+        url = f"/api/orders/{order_id}"
+        initial = {"expected_payable": "590.00", "pay_method": "cash"}
+        self.assertEqual(self.client.post(f"{url}/close/", initial, format="json").status_code, 409)
+
+        for employee, endpoint in ((cook, "food_status"), (bar, "drinks_status")):
+            self.client.force_authenticate(employee)
+            self.assertEqual(
+                self.client.patch(f"{url}/{endpoint}/", {"status": "ready"}, format="json").status_code, 200
+            )
+        self.assertEqual(self.client.post(f"{url}/close/", initial, format="json").status_code, 403)
+
+        self.client.force_authenticate(self.waiter)
+        added = self.client.post(f"{url}/tablet-add-items/", {
+            "tablet_request_id": str(uuid4()),
+            "items": [{"variant": self.latte_v.pk, "quantity": 2, "guest": 2}],
+        }, format="json")
+        self.assertEqual(added.status_code, 200, added.data)
+        self.assertEqual(added.data["food_status"], "ready")
+        self.assertNotEqual(added.data["drinks_status"], "ready")
+        self.assertEqual(self.client.post(f"{url}/close/", initial, format="json").status_code, 409)
+        item = next(row for row in added.data["items"] if row["quantity"] == 2)
+
+        self.client.force_authenticate(bar)
+        started = self.client.patch(f"{url}/item_status/", {
+            "item_id": item["id"], "status": "in_progress",
+        }, format="json")
+        self.assertEqual(started.status_code, 200, started.data)
+        self.client.force_authenticate(self.waiter)
+        remove = {"item_id": item["id"], "code": "wrong"}
+        self.assertEqual(self.client.post(f"{url}/remove_item/", remove, format="json").status_code, 403)
+        removed = self.client.post(f"{url}/remove_item/", {**remove, "code": "1717"}, format="json")
+        self.assertEqual(removed.status_code, 200, removed.data)
+        self.assertEqual(removed.data["total"], "590.00")
+        self.assertEqual(removed.data["food_status"], "ready")
+        self.assertEqual(removed.data["drinks_status"], "ready")
+
+        stale = self.client.post(f"{url}/close/", {**initial, "expected_payable": "1070.00"}, format="json")
+        self.assertEqual(stale.status_code, 409)
+        payment = Payment.objects.create(order_id=order_id, purpose=Payment.Purpose.ORDER,
+            status=Payment.Status.PENDING, provider="manual", amount=Decimal("590.00"))
+        self.assertEqual(self.client.post(f"{url}/close/", initial, format="json").status_code, 409)
+        payment.delete()
+        closed = self.client.post(f"{url}/close/", initial, format="json")
+        self.assertEqual(closed.status_code, 200, closed.data)
+        self.assertEqual(closed.data["status"], "paid")
+        self.assertEqual(self.client.post(f"{url}/close/", initial, format="json").status_code, 400)
+        self.assertEqual(Payment.objects.filter(order_id=order_id).count(), 1)
+
+    def test_owner_replaces_item_removal_code_without_exposing_it(self):
+        from .models import Table
+
+        self.set_mode("hall")
+        Table.objects.create(name="12")
+        self.payload["table"] = "12"
+        created = self.send()
+        self.assertEqual(created.status_code, 201, created.data)
+        order_id, item_id = created.data["id"], created.data["items"][0]["id"]
+        OrderItem.objects.filter(pk=item_id).update(status=Order.StationStatus.IN_PROGRESS)
+        route = "/api/site/item-removal-code/"
+        self.assertEqual(self.client.get(route).status_code, 403)
+        self.assertEqual(self.client.patch(route, {"code": "0171"}, format="json").status_code, 403)
+        owner = User.objects.create_user("code-owner", role=User.Role.ADMIN)
+        self.client.force_authenticate(owner)
+        self.assertEqual(self.client.patch(route, {"code": "a1"}, format="json").status_code, 400)
+        for code in ("0171", "0182"):
+            result = self.client.patch(route, {"code": code}, format="json")
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertEqual(result.data, {"configured": True})
+        self.assertEqual(self.client.get(route).data, {"configured": True})
+        self.assertNotIn("item_remove_code", self.client.get("/api/site/").data)
+        self.client.force_authenticate(self.waiter)
+        url = f"/api/orders/{order_id}/remove_item/"
+        self.assertEqual(self.client.post(url, {"item_id": item_id, "code": "0171"}).status_code, 403)
+        self.assertEqual(self.client.post(url, {"item_id": item_id, "code": "0182"}).status_code, 200)
+
+
+class HallPlanTests(OrderFlowBase):
+    url = "/api/hall-plan/"
+
+    def setUp(self):
+        super().setUp()
+        from .models import Table
+
+        self.set_mode("hall")
+        self.admin = User.objects.create_user(username="manager", role="admin")
+        self.client.force_authenticate(self.admin)
+        self.table = Table.objects.create(name="Терраса")
+        place = dict(id=self.table.pk, x=300, y=240, seats=4, round=False, turned=True)
+        self.payload = dict(revision=0, publish=False, zones=[dict(name="Зал", tables=[place])])
+
+    def save(self):
+        return self.client.post(self.url, self.payload, format="json")
+
+    def test_publication_and_roles(self):
+        self.assertEqual(self.save().status_code, 200)
+        self.assertEqual(self.save().status_code, 409)
+        self.client.force_authenticate(self.waiter)
+        self.assertEqual(self.client.get(self.url + "?edit=1").data, {"zones": []})
+        self.assertEqual(self.save().status_code, 403)
+        self.client.force_authenticate(self.admin)
+        self.payload.update(revision=1, publish=True)
+        self.assertEqual(self.save().status_code, 200)
+        self.client.force_authenticate(self.waiter)
+        self.assertEqual(self.client.get(self.url).data["zones"][0]["tables"][0]["id"], self.table.pk)
+        self.table.is_active = False
+        self.table.save()
+        self.assertEqual(self.client.get(self.url).data["zones"][0]["tables"], [])
+
+    def test_invalid_placements_and_counter(self):
+        rows = self.payload["zones"][0]["tables"]
+        rows.append(rows[0])
+        self.assertEqual(self.save().status_code, 400)
+        rows.pop()
+        rows[0]["id"] = 999999
+        self.assertEqual(self.save().status_code, 400)
+        self.set_mode("counter")
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.save().status_code, 404)
+
+    def test_interior_and_dimensions_survive_publication(self):
+        zone = self.payload["zones"][0]
+        zone["tables"][0].update(width=220, height=110)
+        zone["interior"] = [dict(kind="wall", x=200, y=100, width=400, height=10, label="")]
+        self.payload["publish"] = True
+        self.assertEqual(self.save().status_code, 200)
+        saved = self.client.get(self.url).data["zones"][0]
+        self.assertEqual(saved["interior"], zone["interior"])
+        self.assertEqual(saved["tables"][0]["width"], 220)
+        self.payload["revision"] = 1
+        zone["interior"][0]["x"] = 10
+        self.assertEqual(self.save().status_code, 400)
+        self.assertEqual(self.client.get(self.url).data["zones"][0], saved)
+
+    def test_metric_zone_and_rotated_edges(self):
+        zone = self.payload["zones"][0]
+        zone.update(width_cm=1250, height_cm=725)
+        zone["tables"][0].update(x=1100, y=350, angle=27.5)
+        zone["interior"] = [dict(kind="wall", x=600, y=100, width=400, height=10, angle=45)]
+        self.assertEqual(self.save().status_code, 400)
+        zone["interior"][0]["y"] = 200
+        self.payload["publish"] = True
+        self.assertEqual(self.save().status_code, 200)
+        saved = self.client.get(self.url).data["zones"][0]
+        self.assertEqual(saved["width_cm"], 1250)
+        self.assertEqual(saved["tables"][0]["angle"], 27.5)
+        self.assertEqual(saved["interior"][0]["angle"], 45)

@@ -3,12 +3,18 @@ from datetime import timedelta
 
 from django.utils import timezone
 from django.test import override_settings
+from django.urls import include, path
 from rest_framework.test import APITestCase
 from core.models import Organization
 from users.models import User
 from .models import EvotorProbeCommand, EvotorProbeDevice, EvotorProbePairing, Payment
 
 
+# Exercise the pilot routes without enabling them on the shared application.
+urlpatterns = [path("api/evotor-probe/", include("payments.evotor_probe_urls"))]
+
+
+@override_settings(ROOT_URLCONF=__name__)
 class EvotorProbeTests(APITestCase):
     def setUp(self):
         self.org = Organization.objects.first()
@@ -111,6 +117,7 @@ class EvotorProbeTests(APITestCase):
         self.assertEqual(self.client.post(url, {"status":"receipt_opened", "receipt_uuid":"test"}, format='json').status_code, 200)
 
 
+@override_settings(ROOT_URLCONF=__name__)
 class EvotorPairingTests(APITestCase):
     def setUp(self):
         self.org = Organization.objects.first() or Organization.objects.create(name="Тест", slug="pair")

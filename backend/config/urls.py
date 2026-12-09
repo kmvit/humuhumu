@@ -15,9 +15,10 @@ from catalog.views import (
     ModifierGroupViewSet,
     ProductViewSet,
 )
+from core import tablet, workplaces
 from core.branding import app_icon, manifest
 from finance.views import ExpenseCategoryViewSet, ExpenseViewSet, PayrollViewSet
-from core.views import SiteSettingsView, license_refresh, license_status
+from core.views import SiteSettingsView, item_removal_code, license_refresh, license_status
 from loyalty import views as loyalty_views
 from inventory.views import (
     PurchaseLineViewSet,
@@ -30,6 +31,13 @@ from inventory.views import (
     StockItemViewSet,
     WriteOffViewSet,
 )
+from orders.fulfillment import FulfillmentQuoteView, FulfillmentSettingsView
+from orders.live_delivery import LiveCheckoutView, LiveDeliveryQueueView, YandexCredentialsView, YandexDispatchView
+from orders.courier_demo import (
+    CourierDemoActionView, CourierDemoOrdersView, CourierDemoShiftActionView, CourierDemoShiftView,
+    CourierDemoView, GuestDeliveryCheckoutView, GuestDeliveryPaymentView, GuestDeliveryTrackingView,
+)
+from orders.hall import hall_plan
 from orders.views import OrderViewSet, TableViewSet, dashboard
 from billing.views import license_view
 from payments.views import (
@@ -83,12 +91,36 @@ router.register(
 
 api_patterns = [
     *([path("evotor-probe/", include("payments.evotor_probe_urls"))] if getattr(settings, "EVOTOR_PROBE_ENABLED", False) else []),
+    path("internal/evotor-cloud/", include("payments.evotor_cloud_bridge")),
     # авторизация
+    path("pos/tablet/challenge/", tablet.challenge),
+    path("pos/tablet/binding/", tablet.binding),
+    path("pos/workplaces/", workplaces.manage),
+    path("pos/workplaces/<int:pk>/invite/", workplaces.reissue),
+    path("pos/workplaces/<int:pk>/disconnect/", workplaces.disconnect),
+    path("pos/workplaces/device/", workplaces.device),
     path("auth/token/", LoginView.as_view(), name="token_obtain_pair"),
     path("auth/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
     path("auth/register/", RegisterView.as_view(), name="register"),
     # сайт (публичные настройки)
     path("site/", SiteSettingsView.as_view(), name="site"),
+    path("site/item-removal-code/", item_removal_code, name="item-removal-code"),
+    path("fulfillment/settings/", FulfillmentSettingsView.as_view(), name="fulfillment-settings"),
+    path("fulfillment/quote/", FulfillmentQuoteView.as_view(), name="fulfillment-quote"),
+    path("fulfillment/checkout/", LiveCheckoutView.as_view(), name="fulfillment-checkout"),
+    path("fulfillment/live/", LiveDeliveryQueueView.as_view(), name="fulfillment-live"),
+    path("fulfillment/yandex/", YandexCredentialsView.as_view(), name="fulfillment-yandex"),
+    path("fulfillment/yandex/<int:order_id>/", YandexDispatchView.as_view(), name="fulfillment-yandex-dispatch"),
+    path("fulfillment/courier-demo/", CourierDemoView.as_view(), name="courier-demo"),
+    path("fulfillment/courier-demo/orders/", CourierDemoOrdersView.as_view(), name="courier-demo-orders"),
+    path("fulfillment/courier-demo/shift/", CourierDemoShiftView.as_view(), name="courier-demo-shift"),
+    path("fulfillment/courier-demo/shift/<uuid:claim_id>/accept/", CourierDemoShiftActionView.as_view(), name="courier-demo-shift-accept"),
+    path("fulfillment/courier-demo/shift/<uuid:claim_id>/cancel/", CourierDemoShiftActionView.as_view(), {"action": "cancel"}, name="courier-demo-shift-cancel"),
+    path("fulfillment/courier-demo/shift/<uuid:claim_id>/refund/", CourierDemoShiftActionView.as_view(), {"action": "refund"}, name="courier-demo-shift-refund"),
+    path("fulfillment/courier-demo/checkout/", GuestDeliveryCheckoutView.as_view(), name="courier-demo-checkout"),
+    path("fulfillment/courier-demo/track/", GuestDeliveryTrackingView.as_view(), name="courier-demo-track"),
+    path("fulfillment/courier-demo/payment/", GuestDeliveryPaymentView.as_view(), name="courier-demo-payment"),
+    path("fulfillment/courier-demo/<uuid:claim_id>/", CourierDemoActionView.as_view(), name="courier-demo-action"),
     path("dashboard/", dashboard, name="dashboard"),
     # стиль сгенерированных фото меню (только владелец)
     path(
@@ -134,6 +166,7 @@ api_patterns = [
 urlpatterns = [
     *([path("evotor-probe/", evotor_probe_page)] if getattr(settings, "EVOTOR_PROBE_ENABLED", False) else []),
     path("admin/", admin.site.urls),
+    path("api/hall-plan/", hall_plan),
     path("api/", include(api_patterns)),
     # PWA: имя и иконка приложения — из настроек заведения, а не из сборки фронта.
     path("manifest.webmanifest", manifest, name="manifest"),
@@ -147,4 +180,16 @@ urlpatterns = [
 ]
 
 if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+    # Mirror the production media restriction after normalizing the path.
+    from pathlib import PurePosixPath
+    import posixpath
+    from django.http import Http404
+    from django.views.static import serve
+
+    def public_media(request, path, document_root):
+        parts = PurePosixPath(posixpath.normpath(path)).parts
+        if any(part.lower() == "receipt_scans" for part in parts):
+            raise Http404
+        return serve(request, path, document_root=document_root)
+
+    urlpatterns += static(settings.MEDIA_URL, view=public_media, document_root=settings.MEDIA_ROOT)

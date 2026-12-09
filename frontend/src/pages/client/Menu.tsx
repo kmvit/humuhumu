@@ -4,7 +4,7 @@ import type { Category, Order, Product, ProductVariant } from "../../types";
 import OptionsSheet from "../../components/OptionsSheet";
 import {
   addLine, cartCount, lineCaption, linePrice, lineKey,
-  needsPicking, removeLine, toPayload, variantCount, type Cart,
+  needsPicking, removeLine, toPayload, variantCount, type Basket,
 } from "../../cart";
 import Icon, { categoryIcon } from "../../components/Icon";
 import { SceneBanner, WaveRule } from "../../components/Ornaments";
@@ -16,7 +16,10 @@ import { useTrackedOrder } from "../../orderTrack";
 import { useAppearance, useOrderingPause, useSite, useFeature } from "../../site";
 import { initTable } from "../../table";
 
-export default function Menu() {
+import type { ExternalMenuControls } from "./ExternalMenu";
+
+export default function Menu({ basket, outside }: { basket: Basket; outside?: ExternalMenuControls }) {
+  const external = !!outside;
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [activeCat, setActiveCat] = useState<number | null>(null);
@@ -25,7 +28,7 @@ export default function Menu() {
 
   // Ключ строки — вариант ВМЕСТЕ с набором опций: латте на коровьем и на
   // овсяном это разные позиции с разной ценой (см. cart.ts).
-  const [cart, setCart] = useState<Cart>({});
+  const [cart, setCart] = basket;
   // выбранный объём в карточке: id товара → id варианта
   const [picked, setPicked] = useState<Record<number, number>>({});
   // блюдо, для которого открыт лист выбора объёма и опций
@@ -47,40 +50,43 @@ export default function Menu() {
   // Технический перерыв: меню листается, заказ не отправить.
   const pause = useOrderingPause();
 
-  const { token, order: tracked, track, forget, reload: reloadTracked } = useTrackedOrder();
-  const [table] = useState<string | null>(initTable);
+  const { token, order: tracked, track, forget, reload: reloadTracked } = useTrackedOrder(!external);
+  const [table] = useState(() => external ? null : initTable());
 
   // убираем ?table из адреса — значение уже сохранено, чтобы не мозолило глаз
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).has("table")) {
+    if (!external && new URLSearchParams(window.location.search).has("table")) {
       const u = new URL(window.location.href);
       u.searchParams.delete("table");
       window.history.replaceState({}, "", u.pathname + u.search + u.hash);
     }
-  }, []);
+  }, [external]);
 
   useEffect(() => {
+    if (external) return;
     Promise.all([
       get<Category[]>("/categories/").then(setCategories),
       get<Product[]>("/products/").then(setProducts),
     ])
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, []);
+  }, [external]);
 
+  const menuCategories = outside?.categories ?? categories;
+  const menuProducts = outside?.products ?? products;
   const sections = useMemo(() => {
-    const all = categories
-      .map((c) => ({ cat: c, items: products.filter((p) => p.category === c.id) }))
+    const all = menuCategories
+      .map((c) => ({ cat: c, items: menuProducts.filter((p) => p.category === c.id) }))
       .filter((s) => s.items.length > 0);
     return activeCat ? all.filter((s) => s.cat.id === activeCat) : all;
-  }, [categories, products, activeCat]);
+  }, [menuCategories, menuProducts, activeCat]);
   /** Корзина держится на вариантах: продаётся объём, а не карточка. */
   const byVariant = useMemo(() => {
     const map = new Map<number, { product: Product; variant: ProductVariant }>();
-    for (const product of products)
+    for (const product of menuProducts)
       for (const variant of product.variants) map.set(variant.id, { product, variant });
     return map;
-  }, [products]);
+  }, [menuProducts]);
 
   const total = useMemo(
     () =>
@@ -101,6 +107,7 @@ export default function Menu() {
   const variantOf = (p: Product) =>
     p.variants.find((v) => v.id === pickedFor(p)) ?? p.variants[0];
   const count = cartCount(cart);
+
 
   // при появлении/смене своего заказа показываем его карточку сверху страницы
   // (после отправки пользователь остаётся внизу, где была корзина)
@@ -172,7 +179,7 @@ export default function Menu() {
     <>
       {/* Технический перерыв. Меню оставляем на месте: гость пришёл по QR
           и должен увидеть, куда попал и почему сейчас не принимают. */}
-      {pause && (
+      {!external && pause && (
         <div className="card note-warn">
           <div className="inline">
             <span className="tx-icon"><Icon name="lock" size={18} /></span>
@@ -185,7 +192,7 @@ export default function Menu() {
       )}
 
       {/* сцена с пальмами — только в «Островной» теме */}
-      {theme === "island" && (
+      {!external && theme === "island" && (
         <>
           <SceneBanner />
           <WaveRule />
@@ -196,7 +203,7 @@ export default function Menu() {
         <button className={"navlink" + (activeCat === null ? " active" : "")} onClick={() => setActiveCat(null)}>
           <Icon name="spark" size={16} /> Все
         </button>
-        {categories.map((c) => (
+        {menuCategories.map((c) => (
           <button
             key={c.id}
             className={"navlink" + (activeCat === c.id ? " active" : "")}
@@ -207,7 +214,7 @@ export default function Menu() {
         ))}
       </div>
 
-      {loading ? (
+      {(outside?.loading ?? loading) ? (
         <div className="stack loose mt-5">
           {Array.from({ length: 5 }).map((_, i) => (
             <div className="skeleton sm" key={i} />
@@ -220,8 +227,7 @@ export default function Menu() {
               <h2>
                 <Icon name={categoryIcon(cat.name)} size={18} /> {cat.name}
               </h2>
-              <span className="unit">руб</span>
-            </div>
+              </div>
 
             {items.map((p) => {
               const v = variantOf(p);
@@ -242,7 +248,7 @@ export default function Menu() {
                     />
                   )}
                   <div className="menu-item">
-                    <h3>{p.name} <span className="muted sm">#{p.id}</span></h3>
+                    <h3>{p.name}</h3>
                     {p.description && <p className="menu-desc">{p.description}</p>}
                     {/* Фото нарисовано нейросетью — гость вправе знать, что
                         перед ним не снимок его порции. */}
@@ -264,13 +270,12 @@ export default function Menu() {
                         ))}
                       </div>
                     )}
-                    {v.is_stopped && <span className="stop-badge">Sold out</span>}
                   </div>
                 </div>
-                <span className="menu-price num">{Number(v.price).toLocaleString("ru")}</span>
                 <div className="menu-add">
-                  {v.is_stopped ? (
-                    <span className="muted sm">стоп</span>
+                  <span className="menu-price num">{Number(v.price).toLocaleString("ru")} ₽</span>
+                  {out ? (
+                    <span className="muted sm">Нет в наличии</span>
                   ) : simple && cart[lineKey(v.id, [])] ? (
                     // Степпер только у простого блюда: у блюда с опциями
                     // «минус» не знал бы, какую из строк заказа убавлять.
@@ -284,11 +289,10 @@ export default function Menu() {
                     <button
                       className="btn sm icon"
                       onClick={() => tapAdd(p, v)}
-                      disabled={!p.is_available}
                       aria-label={`Добавить «${p.name} ${v.label}`.trim() + "»"}
                     >
                       {inCart > 0 && <span className="num-badge">{inCart}</span>}
-                      <Icon name={p.is_available ? "plus" : "spark"} size={16} />
+                      <Icon name="plus" size={16} />
                     </button>
                   )}
                 </div>
@@ -299,7 +303,7 @@ export default function Menu() {
         ))
       )}
 
-      {count > 0 && cartOpen && (
+      {!external && count > 0 && cartOpen && (
         <div className="cart-sheet">
           <div className="between" style={{ marginBottom: 4 }}>
             <strong className="title">Ваш заказ</strong>
@@ -315,9 +319,7 @@ export default function Menu() {
               return (
                 <li key={key} className="between">
                   <span className="row-body">
-                    <span>
-                      {p.name} <span className="muted sm">#{p.id}</span>
-                    </span>
+                    <span>{p.name}</span>
                     {caption && <span className="muted sm">{caption}</span>}
                   </span>
                   <span className="inline">
@@ -380,17 +382,21 @@ export default function Menu() {
 
       {count > 0 && (
         <div className="cartbar">
-          <button className="cart-toggle" onClick={() => setCartOpen((o) => !o)}>
-            <Icon name={cartOpen ? "minus" : "plus"} size={16} />
+          <button className="cart-toggle" onClick={outside?.openCart ?? (() => setCartOpen((o) => !o))}>
+            <Icon name={cartOpen ? "minus" : "coffee"} size={16} />
             <span className="stack" style={{ gap: 0, alignItems: "flex-start" }}>
               <span className="muted">Ваш заказ · {count} поз.{cartOpen ? "" : " · посмотреть"}</span>
               <span className="total num">{total.toLocaleString("ru")} ₽</span>
             </span>
           </button>
-          <button className="btn" onClick={submit} disabled={submitting || !!pause}>
-            <Icon name={pause ? "lock" : submitting ? "spark" : "check"} size={18} />
-            {pause ? "Перерыв" : "Отправить"}
-          </button>
+          {outside ? (
+            <button className="btn" onClick={outside.openCart}>К оформлению</button>
+          ) : (
+            <button className="btn" onClick={submit} disabled={submitting || !!pause}>
+              <Icon name={pause ? "lock" : submitting ? "spark" : "check"} size={18} />
+              {pause ? "Перерыв" : "Отправить"}
+            </button>
+          )}
         </div>
       )}
 

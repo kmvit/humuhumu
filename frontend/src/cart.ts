@@ -5,6 +5,7 @@
  *  ключом служит вариант ВМЕСТЕ с набором выбранных опций, а не один
  *  вариант, как было до модификаторов.
  */
+import type { Dispatch, SetStateAction } from "react";
 import type { Product, ProductVariant } from "./types";
 
 export type CartLine = {
@@ -15,6 +16,7 @@ export type CartLine = {
 };
 
 export type Cart = Record<string, CartLine>;
+export type Basket = [Cart, Dispatch<SetStateAction<Cart>>];
 
 /** «12|3,7» — вариант и опции. Сортируем, иначе один набор дал бы два ключа. */
 export function lineKey(variant: number, modifiers: number[]): string {

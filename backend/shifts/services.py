@@ -1,7 +1,7 @@
 """Расчёт денег по смене.
 
 Правила (задаёт владелец, см. ShiftSettings):
-  выручка дня      — сумма закрытых счетов за день, кроме штрафного стола;
+  выручка дня      — закрытые счета и оплаты внешних заказов, кроме штрафного стола;
   списания (штраф) — сумма заказов штрафного стола за день (подарки гостям за
                      косяки персонала) и ручной штраф, делятся поровну и
                      вычитаются.
@@ -18,10 +18,12 @@
 """
 from decimal import ROUND_HALF_UP, Decimal
 
-from django.db.models import Sum
+from django.db import transaction
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from orders.models import Order
+from users.models import User
 
 from .models import FocusItem, Scheme, Shift, ShiftMember, ShiftRate, ShiftSettings, ShiftType
 
@@ -40,7 +42,7 @@ def user_name(user) -> str:
 
 
 def day_revenue(day, penalty_table: str = "") -> Decimal:
-    """Выручка дня — закрытые счета за этот день, минус возвраты этого дня.
+    """Выручка дня — закрытые счета, оплата внешних заказов и возвраты дня.
 
     Возвращённый заказ из выручки дня продажи НЕ убираем: он был продан,
     смена его отработала, а деньги ушли обратно в другой день. Иначе
@@ -48,7 +50,10 @@ def day_revenue(day, penalty_table: str = "") -> Decimal:
     числом каждый раз, когда сегодня кому-то вернули деньги.
     """
     sold = Order.objects.filter(
-        status__in=[Order.Status.PAID, Order.Status.REFUNDED], closed_at__date=day
+        Q(fulfillment__checkout_id__isnull=True, closed_at__date=day,
+          status__in=(Order.Status.PAID, Order.Status.REFUNDED))
+        | Q(fulfillment__checkout_id__isnull=False, paid_at__date=day,
+            status__in=(Order.Status.OPEN, Order.Status.PAID, Order.Status.REFUNDED))
     )
     # Вычитаем чек возвращённого заказа, а не сумму платежа возврата: выручка
     # смены считается по чеку вместе с бонусами, а платёж — только деньгами.
@@ -447,7 +452,10 @@ def update_member(
     # Старшего и время можно править у любой смены — ставку они не меняют.
     if retype or member.shift.date >= timezone.localdate():
         _apply_member_terms(member, ShiftSettings.load())
-    member.save()
+    member.save(update_fields=[
+        "shift_type", "shift_type_name", "role", "is_senior", "starts_at", "ends_at",
+        "planned_hours", "rate", "in_kpi",
+    ])
     return member
 
 
@@ -556,12 +564,18 @@ def _recalc_member(member, cfg) -> None:
     member.planned_hours = member.shift_type.hours
 
 
+@transaction.atomic
 def remove_member(user, day):
     """Менеджер убирает работника из смены. Пустая смена не хранится."""
+    User.tenant.select_for_update().get(pk=user.pk)
     shift = get_shift(day)
     if shift is None:
         return None
-    shift.members.filter(user=user).delete()
+    member = shift.members.filter(user=user).first()
+    if member and member.work_started_at:
+        raise ValueError("По этой смене уже есть отметка о начале работы.")
+    if member:
+        member.delete()
     if not shift.members.exists():
         shift.delete()
         return None
@@ -674,6 +688,8 @@ def shift_report(shift=None, day=None) -> dict:
                 "shift_type_name": m.shift_type_name,
                 "starts_at": m.starts_at.strftime("%H:%M") if m.starts_at else None,
                 "ends_at": m.ends_at.strftime("%H:%M") if m.ends_at else None,
+                "work_started_at": timezone.localtime(m.work_started_at).isoformat() if m.work_started_at else None,
+                "work_ended_at": timezone.localtime(m.work_ended_at).isoformat() if m.work_ended_at else None,
                 "hours": str(m.hours) if m.hours is not None else None,
                 "is_senior": m.is_senior,
                 "in_kpi": m.in_kpi,

@@ -501,7 +501,7 @@ class TBankAcquirer(BaseAcquirer):
                     # Полный расчёт и товар: гость платит за то, что получит
                     # здесь же через несколько минут.
                     "PaymentMethod": "full_payment",
-                    "PaymentObject": "commodity",
+                    "PaymentObject": "service" if line.service else "commodity",
                     "MeasurementUnit": "шт",
                 }
                 for line in lines
@@ -824,7 +824,7 @@ class YooKassaAcquirer(BaseAcquirer):
                     # Полный расчёт и товар: гость платит за то, что получит
                     # здесь же через несколько минут.
                     "payment_mode": "full_payment",
-                    "payment_subject": "commodity",
+                    "payment_subject": "service" if line.service else "commodity",
                 }
                 for line in lines
             ],

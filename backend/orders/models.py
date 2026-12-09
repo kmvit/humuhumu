@@ -1,6 +1,8 @@
+import uuid
 from decimal import Decimal
 
 from django.conf import settings
+from django.core.validators import MinValueValidator
 from django.db import models
 
 from core.tenancy import TenantModel
@@ -50,6 +52,7 @@ class Order(TenantModel):
         # тем днём, когда его сделали (shifts/services.day_revenue).
         REFUNDED = "refunded", "Возврат"
         CANCELLED = "cancelled", "Отменён"
+        DELIVERY_DEMO = "delivery_demo", "Доставка (симуляция)"
 
     class PayMethod(models.TextChoices):
         CASH = "cash", "Наличные"
@@ -116,6 +119,11 @@ class Order(TenantModel):
     # Когда деньги получены. Отдельно от статуса: при предоплате заказ
     # оплачен задолго до того, как его выдали и закрыли, и одним полем
     # status эти два события не различить — а закрытие пишет выручку.
+    # Empty for legacy orders: their existing payment lifecycle is preserved.
+    payment_timing = models.CharField(
+        "Порядок оплаты", max_length=6, blank=True, default="", db_default="",
+        choices=[("before", "До приготовления"), ("after", "После приготовления")],
+    )
     paid_at = models.DateTimeField("Оплачен", null=True, blank=True)
     refunded_at = models.DateTimeField("Деньги возвращены", null=True, blank=True)
     pay_method = models.CharField(
@@ -123,9 +131,7 @@ class Order(TenantModel):
         blank=True, default=PayMethod.CASH,
     )
     total = models.DecimalField("Сумма", max_digits=12, decimal_places=2, default=0)
-    # сколько бонусов списано в счёт заказа (1 бонус = 1 ₽). total остаётся
-    # суммой по меню — иначе разъедется себестоимость и статистика по блюдам,
-    # а деньгами гость платит total за вычетом этой суммы.
+    # Скидка бонусами учитывается отдельно. total содержит полную сумму до скидки.
     bonus_spent = models.DecimalField(
         "Списано бонусами", max_digits=12, decimal_places=2, default=0
     )
@@ -148,17 +154,33 @@ class Order(TenantModel):
     drinks_served_at = models.DateTimeField("Напитки поданы", null=True, blank=True)
     closed_at = models.DateTimeField("Закрыт", null=True, blank=True)
 
+    tablet_request_id = models.UUIDField(null=True, editable=False)
+
     class Meta:
         verbose_name = "Заказ"
         verbose_name_plural = "Заказы"
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "waiter", "tablet_request_id"],
+                condition=models.Q(tablet_request_id__isnull=False),
+                name="unique_tablet_order_request",
+            )
+        ]
 
     def __str__(self):
         return f"Заказ №{self.pk}"
 
+    @property
+    def delivery_charge(self):
+        fulfillment = getattr(self, "fulfillment", None)
+        if fulfillment and self.status != self.Status.DELIVERY_DEMO:
+            return fulfillment.delivery_fee
+        return Decimal("0")
+
     def recalc_total(self):
         """Пересчитать сумму по позициям."""
-        self.total = sum((item.subtotal for item in self.items.all()), start=0)
+        self.total = sum((item.subtotal for item in self.items.all()), start=self.delivery_charge)
         return self.total
 
     @property
@@ -204,6 +226,153 @@ class Order(TenantModel):
         """Заказ готов, когда все его позиции готовы."""
         items = list(self.items.all())
         return bool(items) and all(i.status == self.StationStatus.READY for i in items)
+
+
+class FulfillmentSettings(TenantModel):
+    """Настройки заказов с собой для одного заведения."""
+
+    pickup_enabled = models.BooleanField("Самовывоз включён", default=False)
+    delivery_enabled = models.BooleanField("Доставка включена", default=False)
+    delivery_paused = models.BooleanField("Доставка на паузе", default=False)
+    yandex_credentials = models.TextField(blank=True, default="", editable=False)
+    delivery_address_prefixes = models.TextField("Адреса зоны доставки", blank=True, default="", max_length=4000)
+    delivery_fee = models.DecimalField(
+        "Стоимость доставки", max_digits=12, decimal_places=2, default=0,
+        validators=[MinValueValidator(Decimal("0"))],
+    )
+    delivery_minimum = models.DecimalField(
+        "Минимальная сумма для доставки", max_digits=12, decimal_places=2,
+        default=0, validators=[MinValueValidator(Decimal("0"))],
+    )
+    pickup_minutes = models.PositiveSmallIntegerField(
+        "До готовности самовывоза, мин", default=20, validators=[MinValueValidator(1)],
+    )
+    delivery_minutes = models.PositiveSmallIntegerField(
+        "До получения доставки, мин", default=60, validators=[MinValueValidator(1)],
+    )
+    ordering_opens_at = models.TimeField("Начало приёма заказов", null=True, blank=True)
+    ordering_closes_at = models.TimeField("Конец приёма заказов", null=True, blank=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization"], name="unique_fulfillment_settings_per_org",
+            ),
+        ]
+
+
+class OrderFulfillment(TenantModel):
+    """Условия получения внешнего заказа, зафиксированные при оформлении."""
+
+    class Method(models.TextChoices):
+        PICKUP = "pickup", "Самовывоз"
+        DELIVERY = "delivery", "Доставка"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Ожидает выполнения"
+        READY = "ready", "Готов к выдаче"
+        IN_TRANSIT = "in_transit", "В пути"
+        COMPLETED = "completed", "Получен"
+
+    order = models.OneToOneField(
+        Order, on_delete=models.CASCADE, related_name="fulfillment", verbose_name="Заказ",
+    )
+    method = models.CharField("Способ получения", max_length=8, choices=Method.choices)
+    status = models.CharField(
+        "Статус получения", max_length=12, choices=Status.choices, default=Status.PENDING,
+    )
+    checkout_id = models.UUIDField(null=True, blank=True, unique=True, editable=False)
+    contact_phone = models.CharField("Телефон для связи", max_length=20)
+    delivery_address = models.CharField("Адрес доставки", max_length=255, blank=True)
+    delivery_note = models.CharField("Детали для курьера", max_length=300, blank=True)
+    delivery_fee = models.DecimalField(
+        "Стоимость доставки", max_digits=12, decimal_places=2, default=0,
+        validators=[MinValueValidator(Decimal("0"))],
+    )
+    promised_at = models.DateTimeField("Обещанное время получения")
+    completed_at = models.DateTimeField("Время получения", null=True, blank=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.CheckConstraint(
+                check=(
+                    models.Q(method="delivery", delivery_fee__gte=0)
+                    & ~models.Q(delivery_address="")
+                ) | (
+                    models.Q(method="pickup", delivery_address="", delivery_note="", delivery_fee=0)
+                    & ~models.Q(status="in_transit")
+                ),
+                name="order_fulfillment_matches_method",
+            ),
+            models.CheckConstraint(
+                check=(
+                    models.Q(status="completed", completed_at__isnull=False)
+                    | (~models.Q(status="completed") & models.Q(completed_at__isnull=True))
+                ),
+                name="order_fulfillment_completion_matches_status",
+            ),
+        ]
+
+
+class YandexDispatch(TenantModel):
+    """Текущая заявка курьеру по оплаченному заказу."""
+
+    fulfillment = models.OneToOneField(OrderFulfillment, on_delete=models.CASCADE, related_name="yandex_dispatch")
+    request_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    claim_id = models.CharField(max_length=64, blank=True, default="")
+    provider_status = models.CharField(max_length=64, blank=True, default="")
+    checked_at = models.DateTimeField(null=True, blank=True)
+
+
+
+class CourierDemoClaim(TenantModel):
+    """Локальная заявка для проверки курьерского сценария."""
+
+    class PaymentStatus(models.TextChoices):
+        PENDING = "pending", "Ожидает оплаты"
+        DECLINED = "declined", "Оплата отклонена"
+        PAID = "paid", "Оплачен"
+        REFUNDED = "refunded", "Возврат выполнен"
+
+    request_id = models.UUIDField(default=uuid.uuid4, editable=False)
+    guest_token = models.UUIDField(null=True, blank=True, unique=True, editable=False)
+    order = models.OneToOneField(
+        Order, on_delete=models.CASCADE, related_name="courier_demo_claim", null=True, blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(max_length=40)
+    scenario = models.CharField(max_length=18)
+    history = models.JSONField(default=list)
+    final_price = models.DecimalField(max_digits=12, decimal_places=2, null=True)
+    next_transition_at = models.DateTimeField(null=True, blank=True)
+    payment_status = models.CharField(max_length=8, choices=PaymentStatus.choices, blank=True, default="")
+
+    class Meta(TenantModel.Meta):
+        indexes = [models.Index(fields=["organization", "-created_at"])]
+        constraints = [
+            models.UniqueConstraint(fields=["organization", "request_id"], name="unique_courier_demo_request"),
+        ]
+
+
+class TabletOrderAddition(TenantModel):
+    order = models.ForeignKey(Order, on_delete=models.CASCADE)
+    employee = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    request_id = models.UUIDField()
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["order", "employee", "request_id"],
+                                    name="unique_tablet_order_addition")
+        ]
+
+
+class PaymentRequest(TenantModel):
+    order = models.OneToOneField(Order, on_delete=models.CASCADE, related_name="payment_request")
+    request_id = models.UUIDField(default=uuid.uuid4, unique=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    snapshot = models.CharField(max_length=64)
+    payment = models.ForeignKey("payments.Payment", on_delete=models.PROTECT, null=True, blank=True)
+    requested_at = models.DateTimeField(auto_now=True)
 
 
 class OrderItem(TenantModel):
@@ -319,3 +488,14 @@ class OrderItemModifier(TenantModel):
     def __str__(self):
         return self.name
 
+
+
+class HallPlan(TenantModel):
+    revision = models.PositiveIntegerField(default=0)
+    draft = models.JSONField(default=list)
+    published = models.JSONField(default=list)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["organization"], name="one_hall_plan_per_venue"),
+        ]

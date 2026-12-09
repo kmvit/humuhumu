@@ -1,7 +1,7 @@
 """Смены персонала и расчёт дневной оплаты.
 
 Смена — это рабочий день заведения. Состав смены ставит менеджер (роль «Склад»)
-или админ; сам персонал себя в смену не отмечает, только смотрит. Каждого
+или админ. Сотрудник отмечает начало и завершение своей назначенной смены. Каждого
 ставят с типом смены («08:00–20:00») и ролью — от них зависит ставка.
 Как считается выплата, задаёт схема оплаты (Scheme), см. shifts/services.py.
 """
@@ -258,6 +258,8 @@ class ShiftMember(TenantModel):
     shift_type_name = models.CharField("Название типа", max_length=40, blank=True)
     starts_at = models.TimeField("Пришёл", null=True, blank=True)
     ends_at = models.TimeField("Ушёл", null=True, blank=True)
+    work_started_at = models.DateTimeField("Рабочая смена открыта", null=True, blank=True, editable=False)
+    work_ended_at = models.DateTimeField("Рабочая смена закрыта", null=True, blank=True, editable=False)
     # Длина смены по плану — снимком из типа: от неё считается цена часа
     # (ставка ÷ плановые часы). Время прихода и ухода правят, план — нет.
     planned_hours = models.DecimalField(
@@ -285,7 +287,12 @@ class ShiftMember(TenantModel):
         constraints = [
             models.UniqueConstraint(
                 fields=["shift", "user"], name="unique_shift_member"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["organization", "user"],
+                condition=models.Q(work_started_at__isnull=False, work_ended_at__isnull=True),
+                name="one_open_work_shift_per_employee",
+            ),
         ]
         ordering = ["added_at"]
 

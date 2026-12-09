@@ -169,7 +169,7 @@ def report(period: date_cls) -> dict:
     а закуп это движение денег. Иначе получился бы двойной счёт, поэтому он
     идёт отдельной справочной строкой.
     """
-    from django.db.models import Count, F, Sum
+    from django.db.models import Count, F, Q, Sum
     from decimal import Decimal as D
 
     from inventory.models import Receipt, ReceiptItem, WriteOffItem
@@ -185,8 +185,10 @@ def report(period: date_cls) -> dict:
     # приготовлены, себестоимость по ним понесена. Деньги, ушедшие назад,
     # вычитаем отдельной строкой — тем месяцем, когда их вернули.
     orders = Order.objects.filter(
-        status__in=[Order.Status.PAID, Order.Status.REFUNDED],
-        closed_at__date__range=(first, last),
+        Q(fulfillment__checkout_id__isnull=True, closed_at__date__range=(first, last),
+          status__in=(Order.Status.PAID, Order.Status.REFUNDED))
+        | Q(fulfillment__checkout_id__isnull=False, paid_at__date__range=(first, last),
+            status__in=(Order.Status.OPEN, Order.Status.PAID, Order.Status.REFUNDED))
     )
     refunds = Payment.objects.filter(
         purpose=Payment.Purpose.REFUND,
@@ -206,12 +208,13 @@ def report(period: date_cls) -> dict:
         # не называем алиас total: он перекрыл бы одноимённое поле в Sum ниже
         received=Sum(paid_money),
         turnover=Sum("total"),
+        delivery_fees=Sum("fulfillment__delivery_fee", filter=Q(fulfillment__checkout_id__isnull=False)),
         bonuses=Sum("bonus_spent"),
         checks=Count("id"),
     )
     sales = money(agg["received"])
     revenue = sales - refunded
-    turnover = money(agg["turnover"])  # чек по меню — база для покрытия себестоимости
+    turnover = money(agg["turnover"]) - money(agg["delivery_fees"])
     bonuses_spent = money(agg["bonuses"])
     checks = agg["checks"] or 0
     # Средний чек — про продажи, а не про деньги после возвратов: иначе один

@@ -16,6 +16,7 @@ import Modal from "../../components/ui/Modal";
 import PayRules, { fmtHours } from "./PayRules";
 import { payParts } from "./pay";
 import FocusTab from "./FocusTab";
+import WorkShift from "./WorkShift";
 
 // «2000.00» → «2 000», «1234.50» → «1 234,5»
 function fmtMoney(v: string | number | null | undefined): string {
@@ -424,6 +425,9 @@ export default function Shifts() {
           />
         ))}
 
+      {tab === "day" && day === today && (
+        <WorkShift onChanged={() => { loadDay(day).catch(() => {}); }} />
+      )}
       {/* ——— смена на день ——— */}
       {tab === "day" && shift && (
         <>
@@ -706,6 +710,10 @@ export default function Shifts() {
                       ? ` · ${m.orders} зак. на ${fmtMoney(m.orders_total)}`
                       : ""}
                   </span>
+                  {m.work_started_at && <span className="muted">
+                    {m.work_ended_at ? "Работал" : "На смене"} с {m.work_started_at.slice(11, 16)}
+                    {m.work_ended_at && ` до ${m.work_ended_at.slice(11, 16)}`}
+                  </span>}
                   {/* оплата по часам: видно, что задержался или ушёл раньше */}
                   {m.paid_hours != null &&
                     m.planned_hours != null &&
@@ -765,7 +773,7 @@ export default function Shifts() {
                     <Icon name="edit" size={15} />
                   </button>
                 )}
-                {canEdit && (
+                {canEdit && !m.work_started_at && (
                   <button
                     className="icon-btn"
                     disabled={busy}

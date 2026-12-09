@@ -31,6 +31,7 @@ export default defineConfig({
           /^\/manifest\.webmanifest$/,
           /^\/app-icon-/,
         ],
+        importScripts: ["/retire-media-cache.js"],
         cleanupOutdatedCaches: true,
         clientsClaim: true,
         skipWaiting: true,
@@ -42,11 +43,18 @@ export default defineConfig({
             handler: "NetworkOnly",
           },
           {
+            // Legacy originals may still exist in the browser HTTP cache.
+            urlPattern: ({ url }) => url.pathname.startsWith("/media/") &&
+              /(?:^|\/)receipt_scans(?:\/|$)/i.test(decodeURIComponent(url.pathname)),
+            handler: "NetworkOnly",
+            options: { fetchOptions: { cache: "no-store" } },
+          },
+          {
             // Фото блюд и логотип — из кэша мгновенно, обновление в фоне.
             urlPattern: ({ url }) => url.pathname.startsWith("/media/"),
             handler: "StaleWhileRevalidate",
             options: {
-              cacheName: "media-images",
+              cacheName: "public-media-images-v2",
               expiration: { maxEntries: 120, maxAgeSeconds: 60 * 60 * 24 * 30 },
               cacheableResponse: { statuses: [0, 200] },
             },

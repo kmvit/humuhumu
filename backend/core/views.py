@@ -1,10 +1,10 @@
-from rest_framework import generics
+from rest_framework import generics, serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-from users.permissions import IsStaffRole, IsWarehouseOrAdmin
+from users.permissions import IsAdminRole, IsStaffRole, IsWarehouseOrAdmin
 
 from .license import status_payload, sync_license
 
@@ -34,6 +34,25 @@ class SiteSettingsView(generics.RetrieveUpdateAPIView):
         if PROFILE_FIELDS & set(self.request.data) and self.request.user.role != "admin":
             raise PermissionDenied("Название, контакты и реквизиты меняет администратор")
         serializer.save()
+
+
+class ItemRemovalCodeSerializer(serializers.Serializer):
+    code = serializers.RegexField(
+        r"\A[0-9]{4,20}\Z", allow_blank=True, write_only=True,
+        error_messages={"invalid": "Введите от 4 до 20 цифр."},
+    )
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAdminRole])
+def item_removal_code(request):
+    site = SiteSettings.load()
+    if request.method == "PATCH":
+        serializer = ItemRemovalCodeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        site.item_remove_code = serializer.validated_data["code"]
+        site.save(update_fields=["item_remove_code"])
+    return Response({"configured": bool(site.item_remove_code)})
 
 
 @api_view(["GET"])

@@ -68,6 +68,9 @@ class OrderItemAdmin(admin.ModelAdmin):
     inlines = [OrderItemModifierInline]
     change_list_template = "admin/orders/orderitem/change_list.html"
 
+    def get_queryset(self, request):
+        return super().get_queryset(request).exclude(order__status=Order.Status.DELIVERY_DEMO)
+
     @admin.display(description="Сумма")
     def subtotal_display(self, obj):
         return obj.subtotal
@@ -124,6 +127,9 @@ class OrderAdmin(admin.ModelAdmin):
     inlines = [OrderItemInline]
     date_hierarchy = "created_at"
     change_list_template = "admin/orders/order/change_list.html"
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).exclude(status=Order.Status.DELIVERY_DEMO)
 
     def changelist_view(self, request, extra_context=None):
         response = super().changelist_view(request, extra_context)

@@ -7,10 +7,10 @@ from .models import EvotorLanTransfer, Payment
 from orders.models import Order
 
 
-def snapshot(order, tax):
+def snapshot(order, tax, allow_awaiting=False):
     if tax not in ("NO_VAT", "VAT_0", "VAT_10"):
         raise ValidationError("Выберите ставку НДС для пробного чека: без НДС, 0% или 10%.")
-    if order.status not in (Order.Status.OPEN, Order.Status.UNPAID) or order.paid_at:
+    if order.status not in ((Order.Status.OPEN, Order.Status.UNPAID, Order.Status.AWAITING) if allow_awaiting else (Order.Status.OPEN, Order.Status.UNPAID)) or order.paid_at:
         raise ValidationError("Можно передать только неоплаченный открытый заказ.")
     if Payment.objects.filter(order=order, status=Payment.Status.PENDING).exists():
         raise ValidationError("По заказу уже ожидается другая оплата. Завершите её перед передачей.")
@@ -52,7 +52,7 @@ def prepare(order_id, tax, device_id, payment_tracking=False):
 
 
 def data(transfer):
-    return dict(id=str(transfer.id), payload=transfer.payload, result=transfer.result)
+    return dict(id=transfer.payload.get("command_id", str(transfer.id)), payload=transfer.payload, result=transfer.result)
 
 
 @transaction.atomic
@@ -62,8 +62,8 @@ def record_result(order_id, body, user=None, allow_payment=False):
     except (ValueError, TypeError, AttributeError):
         raise ValidationError("Некорректный ID передачи.")
     order = Order.objects.select_for_update().get(pk=order_id)
-    transfer = EvotorLanTransfer.objects.select_for_update().filter(order_id=order_id, pk=identifier).first()
-    if not transfer:
+    transfer = EvotorLanTransfer.objects.select_for_update().filter(order_id=order_id).first()
+    if not transfer or str(identifier) != transfer.payload.get("command_id", str(transfer.pk)):
         raise ValidationError("Передача заказа не найдена.")
     result = body.get("result")
     if isinstance(result, dict) and result.get("status") == "receipt_paid":
@@ -71,11 +71,19 @@ def record_result(order_id, body, user=None, allow_payment=False):
     if transfer.result.get("status") == "receipt_paid":
         # A delayed opened response must not undo an already committed payment.
         return transfer
-    if not isinstance(result, dict) or result.get("status") not in ("receipt_opened", "error", "needs_review"):
+    if not isinstance(result, dict) or result.get("status") not in ("receipt_opened", "receipt_cleared", "error", "needs_review"):
         raise ValidationError("Это не результат открытия чека.")
     clean = {k: str(result.get(k, ""))[:500] for k in ("status", "message", "receipt_uuid")}
+    if clean['status'] == 'receipt_cleared':
+        if transfer.payload.get('transport') != 'cloud_demo' or result.get('clear_evidence') not in ('deleted_event_and_absent', 'empty_unpaid_draft', 'owner_verified_deleted'):
+            raise ValidationError('Нет подтверждения удаления неоплаченного чека.')
+        try:
+            clean['receipt_uuid'] = str(UUID(clean['receipt_uuid']))
+        except (ValueError, TypeError):
+            raise ValidationError('Не указан удалённый чек.')
+        clean['clear_evidence'] = result['clear_evidence']
     clean["retryable"] = result.get("retryable") is True and clean["status"] == "error"
-    transition = transfer.result.get("status") == "receipt_opened" and clean["status"] == "needs_review" and transfer.result.get("receipt_uuid") == clean["receipt_uuid"]
+    transition = transfer.result.get("status") == "receipt_opened" and clean["status"] in ("needs_review", "receipt_cleared") and transfer.result.get("receipt_uuid") == clean["receipt_uuid"]
     if transfer.result and not transfer.result.get("retryable") and not transition and transfer.result != clean:
         raise ValidationError("Результат уже сохранён. Проверьте чек на кассе.")
     transfer.result = clean
@@ -122,16 +130,16 @@ def record_paid(transfer, order, result, user, allow_payment):
     if transfer.result.get("status") not in (None, "receipt_opened"):
         raise ValidationError("Эта передача требует ручной проверки.")
     # Recheck the live order, not the tablet's cached card. Never overwrite another payment.
-    current = snapshot(order, transfer.payload["positions"][0]["tax"])
+    current = snapshot(order, transfer.payload["positions"][0]["tax"], allow_awaiting=transfer.payload.get("lifecycle") is True)
     if any(current[k] != transfer.payload[k] for k in current):
         raise ValidationError("Заказ изменён после передачи: оплату нужно сверить вручную.")
     external_id = f"evotor:{device_id}:{receipt_uuid}"
     if Payment.objects.filter(external_id=external_id).exists():
         raise ValidationError("Этот чек уже связан с другим платежом.")
     payment = Payment.objects.create(order=order, purpose=Payment.Purpose.ORDER,
-        status=Payment.Status.PENDING, provider="evotor_lan", external_id=external_id,
+        status=Payment.Status.PENDING, provider="evotor_cloud" if transfer.payload.get("transport") == "cloud_demo" else "evotor_lan", external_id=external_id,
         amount=amount, method=method, kassa_receipt_id=receipt_uuid)
-    apply_payment_result(payment, success=True, user=user)
+    apply_payment_result(payment, success=True, user=user, keep_open=transfer.payload.get("transport") == "cloud_demo" and transfer.payload.get("lifecycle") is True)
     transfer.result = clean
     transfer.save(update_fields=["result"])
     return transfer

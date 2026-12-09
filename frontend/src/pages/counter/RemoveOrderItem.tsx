@@ -26,7 +26,7 @@ export default function RemoveOrderItem({ order, item, onDone }: {
       const messages = [updated.status === "cancelled" ? "Последняя позиция и заказ отменены" : "Позиция отменена, сумма пересчитана"];
       if (Number(order.bonus_spent) > 0) messages.push("Бонусы возвращены гостю");
       if (order.kassa_waiting && updated.status !== "cancelled" && !updated.kassa_waiting) {
-        messages.push("Отправьте обновлённый заказ на кассу кнопкой «На кассу»");
+        messages.push("Чтобы принять оплату за обновлённый заказ, нажмите «Оплатить»");
       }
       toast(messages.join(". "));
     } catch (e) {

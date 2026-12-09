@@ -1,8 +1,10 @@
 from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
@@ -17,7 +19,8 @@ from catalog.models import (
 from orders.models import Order, OrderItem, OrderItemModifier
 
 from .services import return_order_item, write_off_order_item
-from core.models import SiteSettings
+from core.models import Organization, SiteSettings
+from core.tenancy import organization_context
 from users.models import User
 
 from .models import (
@@ -454,6 +457,52 @@ class ScanQuotaTests(APITestCase):
         self.assertEqual(self._upload().status_code, 201)
         row = ScanQuota.objects.get(month=timezone.localdate().replace(day=1))
         self.assertEqual(row.used, 1)
+
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_original_is_private_and_scoped_to_warehouse_role_and_cafe(self):
+        with TemporaryDirectory() as root, override_settings(MEDIA_ROOT=root):
+            uploaded = self._upload()
+            self.assertEqual(uploaded.status_code, 201)
+            doc = uploaded.json()
+            path = urlsplit(doc["image"]).path
+            self.assertEqual(path, f"/api/inventory/receipt-scans/{doc['id']}/image/")
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(b"".join(response.streaming_content), self._photo().read())
+            self.assertIn("no-store", response["Cache-Control"])
+
+            waiter = User.objects.create_user("waiter-scan", role=User.Role.WAITER)
+            self.client.force_authenticate(waiter)
+            self.assertEqual(self.client.get(path).status_code, 403)
+            self.client.force_authenticate(None)
+            self.assertEqual(self.client.get(path).status_code, 401)
+
+            other = Organization.objects.create(name="Other", slug="other", domain="other.test")
+            with organization_context(other):
+                user = User.objects.create_user("other-scan", role=User.Role.WAREHOUSE)
+            self.client.force_authenticate(user)
+            self.assertEqual(self.client.get(path, HTTP_HOST=other.domain).status_code, 404)
+
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_admin_download_respects_selected_cafe(self):
+        with TemporaryDirectory() as root, override_settings(MEDIA_ROOT=root):
+            scan = ReceiptScan.objects.create(image=self._photo())
+            owner = User.objects.create_superuser("scan-owner", password="pass")
+            self.client.force_authenticate(None)
+            self.client.force_login(owner)
+            path = f"/admin/inventory/receiptscan/{scan.pk}/image/"
+            form = self.client.get(f"/admin/inventory/receiptscan/{scan.pk}/change/")
+            self.assertContains(form, path)
+            self.assertNotContains(form, scan.image.url)
+            download = self.client.get(path)
+            self.assertEqual(download.status_code, 200)
+            self.assertEqual(b"".join(download.streaming_content), self._photo().read())
+
+            other = Organization.objects.create(name="Other", slug="other", domain="other.test")
+            with organization_context(other):
+                owner_b = User.objects.create_superuser("owner-b", password="pass")
+            self.client.force_login(owner_b)
+            self.assertEqual(self.client.get(path, HTTP_HOST=other.domain).status_code, 404)
 
     def test_last_scan_passes_and_the_next_is_refused(self):
         self._seed(used=ScanQuota.MONTHLY_LIMIT - 1)

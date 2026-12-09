@@ -1,7 +1,11 @@
+import Hall from "./pages/Hall";
+import { useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { useAuth } from "./auth";
 import { useAppearance, useFeature, useSite } from "./site";
 import Layout from "./components/Layout";
+import ExternalMenu from "./pages/client/ExternalMenu";
+import type { Cart } from "./cart";
 import { PaperBackdrop } from "./components/Ornaments";
 import Login from "./pages/Login";
 import Menu from "./pages/client/Menu";
@@ -10,6 +14,9 @@ import Waiter from "./pages/waiter/Waiter";
 import Counter from "./pages/counter/Counter";
 import Kitchen from "./pages/kitchen/Kitchen";
 import Bar from "./pages/bar/Bar";
+import LiveDelivery from "./pages/board/LiveDelivery";
+import DeliveryShift from "./pages/board/DeliveryShift";
+import { courierShiftRoles } from "./courierDemo";
 import Dashboard from "./pages/admin/Dashboard";
 import Settings from "./pages/admin/Settings";
 import Catalog from "./pages/admin/Catalog";
@@ -61,10 +68,13 @@ const HOME_BY_ROLE: Record<Role, string> = {
 
 export default function App() {
   const { user, loading } = useAuth();
+  const cafeCart = useState<Cart>({});
+  const externalCart = useState<Cart>({});
   const { theme } = useAppearance();
   // Формат заведения: в «стойке» нет столов и официанта — заказ собирает
   // и выдаёт один человек, поэтому у роли официанта другой экран.
-  const counter = useSite()?.service_mode === "counter";
+  const mode = useSite()?.service_mode;
+  const counter = mode === "counter";
   const stations = useFeature("stations");
 
   // фирменный декор (штриховка, пальмы) — только в «Островной» теме
@@ -90,18 +100,25 @@ export default function App() {
       />
       {/* Полноэкранная фотолента — главная для гостя; ?table из QR остаётся
           в URL до сохранения номера стола самим меню. */}
-      <Route path="/reels" element={<MenuReels />} />
-      {!user && <Route path="/" element={<MenuReels />} />}
+      <Route path="/reels" element={<MenuReels basket={cafeCart} />} />
+      <Route path="/order" element={<ExternalMenu basket={externalCart} />} />
+      {!user && <Route path="/" element={<MenuReels basket={cafeCart} />} />}
       <Route element={<Layout />}>
         {/* юридические страницы — открыты всем */}
         <Route path="/offer" element={<Offer />} />
         <Route path="/privacy" element={<Privacy />} />
         <Route path="/payment" element={<Payment />} />
         <Route path="/contacts" element={<Contacts />} />
-        {!user && <Route path="/menu" element={<Menu />} />}
-        {user?.role === "client" && <Route path="/client" element={<Menu />} />}
+        {!user && <Route path="/menu" element={<Menu basket={cafeCart} />} />}
+        {user?.role === "client" && <Route path="/client" element={<Menu basket={cafeCart} />} />}
         {user?.role === "waiter" && (
           <Route path="/waiter" element={counter ? <Counter /> : <Waiter />} />
+        )}
+        {(user?.role === "admin" || user?.role === "waiter") && (
+          <Route path="/delivery-shift" element={<LiveDelivery />} />
+        )}
+        {import.meta.env.DEV && user && courierShiftRoles.includes(user.role) && (
+          <Route path="/delivery-simulation" element={<DeliveryShift />} />
         )}
         {user?.role === "cook" && (
           <Route
@@ -136,6 +153,7 @@ export default function App() {
             element={<Gated feature="inventory" what="Склад" need="Максимум"><Warehouse /></Gated>}
           />
         )}
+        {user?.role === "admin" && !counter && <Route path="/hall" element={mode === "hall" ? <Hall edit /> : null} />}
         {user?.role === "admin" && <Route path="/admin" element={<Dashboard />} />}
         {user?.role === "admin" && <Route path="/settings/:section?" element={<Settings />} />}
         {user?.role === "admin" && <Route path="/catalog" element={<Catalog />} />}

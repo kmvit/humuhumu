@@ -33,11 +33,13 @@ export default function OrderStatus({
   const counter = site?.service_mode === "counter";
   // кнопку оплаты показываем, только если банк подключён, — иначе гость
   // упрётся в ошибку провайдера
-  const evotor = order.evotor_cloud === true;
+  const external = !!order.fulfillment;
+  const delivery = order.fulfillment?.method === "delivery";
+  const evotor = !external && order.evotor_cloud === true;
   const canPayOnline = !evotor && site?.online_payment === true;
   // «Оплатить на кассе» — заказ уходит на кассу заведения. Только на
   // стойке: в зале счёт на кассу отправляет официант.
-  const canPayKassa = !evotor && counter && site?.kassa_payment === true
+  const canPayKassa = !external && !evotor && counter && site?.kassa_payment === true
     && (order.payment_timing !== "after" || order.is_ready);
   const notify = useToast();
   const [paying, setPaying] = useState(false);
@@ -61,13 +63,20 @@ export default function OrderStatus({
   // понимает, что заказ живёт не вечно, и возвращается к отменённому.
   const leftToPay = Math.max(0, 15 - minutesBetween(order.created_at));
   const head =
-    st === "requested" ? "Заявка принята"
+    delivery && order.fulfillment?.status === "completed" ? "Заказ доставлен"
+    : delivery && order.fulfillment?.status === "in_transit" ? "Заказ в пути"
+    : delivery && st === "open" && order.is_ready ? "Заказ готов к отправке"
+    : st === "requested" ? "Заявка принята"
     : st === "unpaid" ? "Ждём оплату"
     : st === "open" ? (order.is_ready ? "Готово!" : "Готовится")
     : st === "paid" ? "Заказ закрыт"
+    : st === "refunded" ? "Возврат оформлен"
     : "Заказ отменён";
   const note =
-    evotor && !order.paid_at && st === "unpaid"
+    delivery && order.fulfillment?.status === "completed" ? "Спасибо за заказ!"
+    : delivery && order.fulfillment?.status === "in_transit" ? "Курьер забрал заказ и едет к вам."
+    : delivery && st === "open" ? (order.is_ready ? "Кафе передаст его курьеру." : "Кафе готовит заказ.")
+    : evotor && !order.paid_at && st === "unpaid"
       ? `Подойдите к баристе и назовите ${order.customer_name ? `имя «${order.customer_name}»` : `номер заказа ${order.id}`} — оплатить можно на кассе. После подтверждения оплаты начнём готовить. Для отмены обратитесь к баристе.`
     : evotor && !order.paid_at && st === "open" && order.is_ready
       ? "Заказ готов. Подойдите к баристе, оплатите на кассе и заберите заказ."
@@ -83,6 +92,7 @@ export default function OrderStatus({
         ? counter ? "Готово — подойдите к окну и назовите свой номер." : "Ваш заказ готов, можно забирать."
         : counter ? "Готовим. Следите за номером — здесь появится «готово»." : `Заказ готовится${order.table ? `, стол ${order.table}` : ""}.`
     : st === "paid" ? "Спасибо, что были у нас!"
+    : st === "refunded" ? "Оплата возвращена."
     : "Заказ отменён.";
 
   /** Уводим гостя на страницу банка. Заказ пометит оплаченным вебхук,
@@ -148,7 +158,7 @@ export default function OrderStatus({
   return (
     <>
       {/* На стойке номер — единственный способ забрать заказ, поэтому крупно. */}
-      {counter && order.daily_number != null && st !== "cancelled" && (
+      {!delivery && (counter || external) && order.daily_number != null && st !== "cancelled" && (
         <div className="pickup-no mt-4">
           <span className="muted">Ваш номер</span>
           <strong>{order.daily_number}</strong>
@@ -191,6 +201,12 @@ export default function OrderStatus({
             </li>
           ))}
         </ul>
+        {delivery && (
+          <div className="between mt-3">
+            <span>Доставка</span>
+            <strong>{Number(order.fulfillment?.fee).toLocaleString("ru")} ₽</strong>
+          </div>
+        )}
         <div className="between rule-top mt-3">
           <strong>Итого</strong>
           <strong className="num">{Number(order.total).toLocaleString("ru")} ₽</strong>
@@ -221,13 +237,13 @@ export default function OrderStatus({
         ) : null
       ) : atKassa ? null : (
         <>
-          <GuestBonus order={order} onDone={onReload} />
+          {!external && <GuestBonus order={order} onDone={onReload} />}
 
           {/* Оплаченный заказ кнопку не показывает, даже пока готовится: при
               предоплате деньги уже взяты, а статус ещё «открыт» — гость
               заплатил бы второй раз. «Онлайн», а не «картой»: на кассе картой
               тоже можно, и гость путался, чем эти две кнопки отличаются. */}
-          {canPayOnline && askContact && !order.paid_at && st !== "paid" && st !== "cancelled" && (
+          {canPayOnline && askContact && !order.paid_at && st !== "paid" && st !== "cancelled" && st !== "refunded" && (
             <label className="field mt-4">
               <span className="label">Куда прислать чек</span>
               <input
@@ -242,7 +258,7 @@ export default function OrderStatus({
               />
             </label>
           )}
-          {canPayOnline && !order.paid_at && st !== "paid" && st !== "cancelled" && (
+          {canPayOnline && !order.paid_at && st !== "paid" && st !== "cancelled" && st !== "refunded" && (
             <button
               className={"btn block " + (askContact ? "mt-2" : "mt-4")}
               disabled={paying || (askContact && !contact.trim())}

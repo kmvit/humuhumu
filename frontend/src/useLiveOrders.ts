@@ -21,16 +21,21 @@ export function useLiveOrders(
   const { intervalMs = 5000, sound = true, alertWhen } = opts;
   const [orders, setOrders] = useState<Order[]>([]);
   const [highlight, setHighlight] = useState<Set<number>>(new Set());
+  const [connected, setConnected] = useState(false);
   const seen = useRef<Set<number>>(new Set());
   const firstLoad = useRef(true);
+  const request = useRef(0);
 
   const reload = useCallback(async () => {
+    const revision = ++request.current;
     let data: Order[];
     try {
       data = await get<Order[]>(path);
     } catch {
+      if (revision === request.current) setConnected(false);
       return;
     }
+    if (revision !== request.current) return;
     // Заказ, который ещё не пора готовить, в «видели» не заносим — иначе
     // он перестанет быть новым к тому моменту, когда станет нужным.
     const ready = data.filter((o) => (alertWhen ? alertWhen(o) : true));
@@ -50,13 +55,17 @@ export function useLiveOrders(
     }
     firstLoad.current = false;
     setOrders(data);
+    setConnected(true);
   }, [path, sound, alertWhen]);
 
   useEffect(() => {
     reload();
     const t = window.setInterval(reload, intervalMs);
-    return () => window.clearInterval(t);
+    return () => {
+      request.current++;
+      window.clearInterval(t);
+    };
   }, [reload, intervalMs]);
 
-  return { orders, setOrders, highlight, reload };
+  return { orders, setOrders, highlight, reload, connected };
 }

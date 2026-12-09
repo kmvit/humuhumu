@@ -1,0 +1,41 @@
+.delivery-shift-list.card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.delivery-shift-entry + .delivery-shift-entry {
+  border-top: 1px solid var(--border);
+}
+
+.delivery-shift-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 16px;
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.delivery-shift-row:hover,
+.delivery-shift-row[aria-expanded="true"] {
+  background: var(--brand-soft);
+}
+
+.delivery-shift-row:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+
+.delivery-shift-row .chip {
+  white-space: normal;
+}
+
+.delivery-shift-details {
+  padding: 4px 16px 16px;
+}

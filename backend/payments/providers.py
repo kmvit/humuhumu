@@ -673,7 +673,7 @@ def kassa_only() -> bool:
 
     if SiteSettings.load().service_mode != SiteSettings.ServiceMode.COUNTER:
         return False
-    return kassa_available()
+    return SiteSettings.load().kassa == SiteSettings.Kassa.EVOTOR or kassa_available()
 
 
 def kassa_available() -> bool:

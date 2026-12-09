@@ -10,6 +10,7 @@ export default function Stepper({
   onInc,
   disabled = false,
   decDisabled = false,
+  incDisabled = false,
   decDanger = false,
   decIcon = "minus",
   size = 16,
@@ -21,6 +22,7 @@ export default function Stepper({
   onDec: () => void;
   onInc: () => void;
   disabled?: boolean;
+  incDisabled?: boolean;
   decDisabled?: boolean; // отключить только «−» (например, позицию уже готовят)
   decDanger?: boolean;
   decIcon?: IconName;
@@ -40,7 +42,7 @@ export default function Stepper({
         <Icon name={decIcon} size={size} />
       </button>
       <span className="count num">{value}</span>
-      <button onClick={onInc} disabled={disabled} aria-label={ariaInc}>
+      <button onClick={onInc} disabled={disabled || incDisabled} aria-label={ariaInc}>
         <Icon name="plus" size={size} />
       </button>
     </div>

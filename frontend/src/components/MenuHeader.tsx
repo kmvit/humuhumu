@@ -10,16 +10,17 @@ import DemoAccess from "./DemoAccess";
 
 type MenuHeaderProps = {
   mode: "list" | "photos";
+  external?: boolean;
   overlay?: boolean;
   table?: string | null;
 };
 
 /** Одна и та же навигация гостя для меню списком и полноэкранной фотоленты. */
-export default function MenuHeader({ mode, overlay = false, table }: MenuHeaderProps) {
+export default function MenuHeader({ mode, external = false, overlay = false, table }: MenuHeaderProps) {
   const site = useSite();
   const { user } = useAuth();
   const { theme, toggle } = useTheme();
-  const [urlTable] = useState(initTable);
+  const [urlTable] = useState(() => external ? null : initTable());
   const activeTable = table === undefined ? urlTable : table;
   const counter = site?.service_mode === "counter";
   const name = site?.name || "Кафе";
@@ -27,7 +28,7 @@ export default function MenuHeader({ mode, overlay = false, table }: MenuHeaderP
   return (
     <header className={"menu-header" + (overlay ? " menu-header-overlay" : " menu-header-page")}>
       <div className="menu-header-inner">
-        <Link className="menu-header-brand" to="/" aria-label={`${name} — главная`}>
+        <Link className="menu-header-brand" to={external ? "/order" : "/"} aria-label={`${name} — главная`}>
           <span className="menu-header-logo">
             {site?.logo ? <img src={site.logo} alt="" /> : <Icon name="coffee" size={18} />}
           </span>
@@ -41,7 +42,7 @@ export default function MenuHeader({ mode, overlay = false, table }: MenuHeaderP
               <span className="menu-header-table-label">Стол&nbsp;</span>{activeTable}
             </span>
           )}
-          <MenuModeSwitch current={mode} />
+          <MenuModeSwitch current={mode} external={external} />
           <button
             className="icon-btn menu-header-theme"
             onClick={toggle}

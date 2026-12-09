@@ -3,20 +3,24 @@ from decimal import Decimal, InvalidOperation
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status, viewsets
+from django.utils.crypto import constant_time_compare
+from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from catalog.models import Category
-from core.models import SiteSettings
+from core.models import Organization, SiteSettings
+from core.tablet import verify_active_command
 from core.plans import RequiresStations
 from core.tenancy import current_organization
 from inventory.services import return_order_item, write_off_order_item
 from users.models import User
 from users.permissions import IsAdminRole, IsBarOrAdmin, IsCookOrAdmin, IsWaiterOrAdmin
 
-from .models import Order, OrderItem, OrderItemCancellation, Table
+from . import payment_requests
+from .models import Order, OrderItem, OrderItemCancellation, PaymentRequest, Table, TabletOrderAddition
 from .serializers import (
     ClientOrderSerializer,
     OrderCreateSerializer,
@@ -31,7 +35,9 @@ from .services import (
     create_request,
     resolve_performer,
 )
+from payments.evotor_cloud_orders import EvotorOrderMixin, cloud_transfers
 from payments.models import Payment
+from payments import tablet_simulator
 from payments.services import (
     GUEST_KASSA_FAILED,
     NeedContact,
@@ -39,6 +45,7 @@ from payments.services import (
     ProviderRefused,
     apply_payment_result,
     drop_kassa_orders,
+    pending_order_payments,
     record_manual_payment,
     record_prepayment,
     refund_order,
@@ -71,7 +78,18 @@ STATION_SERVED = {
 }
 
 
-class OrderViewSet(viewsets.ModelViewSet):
+class TabletPaymentStartSerializer(serializers.Serializer):
+    key = serializers.UUIDField()
+    expected_payable = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
+    scenario = serializers.ChoiceField(choices=("success", "declined", "lost"))
+    method = serializers.ChoiceField(choices=(Payment.Method.CASH, Payment.Method.CARD))
+
+
+class TabletPaymentReconcileSerializer(serializers.Serializer):
+    attempt_id = serializers.IntegerField(min_value=1)
+
+
+class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
     """Заказы: официант создаёт/закрывает; кухня и бар ведут готовность позиций."""
 
     http_method_names = ["get", "post", "patch"]
@@ -85,7 +103,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             return [AllowAny()]
         if self.action == "sales":
             return [IsAdminRole()]
-        if self.action == "create":
+        if self.action in ("create", "tablet_create", "tablet_payment", "payment_request", "payment_queue"):
             return [IsWaiterOrAdmin()]
         # Экраны кухни и бара — тариф «Зал»: на «Старте» станции не
         # работают с заказами, официант ведёт всё сам.
@@ -99,7 +117,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             from core.plans import RequiresLoyalty
 
             return [IsWaiterOrAdmin(), RequiresLoyalty()]
-        if self.action in ("evotor_lan_pending", "evotor_lan", "close_table", "close", "cancel", "add_items", "remove_item", "item_guest", "item_qty", "confirm", "prepaid", "performer", "refund", "set_comment", "move", "move_items", "serve", "pay_terminal", "pay_result", "kassa_paid"):
+        if self.action in ("evotor_lan_pending", "evotor_lan", "close_table", "close", "cancel", "add_items", "tablet_add_items", "remove_item", "item_guest", "item_qty", "confirm", "prepaid", "performer", "refund", "set_comment", "move", "move_items", "serve", "pay_terminal", "pay_result", "kassa_paid"):
             return [IsWaiterOrAdmin()]
         # item_status — право проверяем внутри по станции позиции
         return [IsAuthenticated()]
@@ -116,14 +134,17 @@ class OrderViewSet(viewsets.ModelViewSet):
             device_id = str(UUID(request.query_params.get("device_id", "")))
         except (ValueError, TypeError):
             raise ValidationError("Некорректный ID кассы.")
-        transfers = EvotorLanTransfer.objects.filter(payload__payment_tracking=True,
-            payload__device_id=device_id).filter(Q(result={}) | Q(result__status="receipt_opened")).order_by("created_at")[:100]
+        transfers = EvotorLanTransfer.objects.filter(
+            payload__payment_tracking=True, payload__device_id=device_id,
+        ).filter(
+            Q(payload__transport__isnull=True) | ~Q(payload__transport="cloud_demo"),
+            Q(result={}) | Q(result__status="receipt_opened"),
+        ).order_by("created_at")[:100]
         return Response([{"id":str(t.id), "order_id":t.order_id, "result":t.result} for t in transfers])
 
     @action(detail=True, methods=["post"], url_path="evotor-lan")
     def evotor_lan(self, request, pk=None):
         from django.conf import settings
-        from rest_framework.exceptions import PermissionDenied
         if request.get_host().split(":")[0].lower() not in settings.EVOTOR_LAN_HOSTS:
             raise PermissionDenied("Прямой обмен с Эвотором для этого заведения не включён.")
         from payments.evotor_lan import prepare, record_result, data
@@ -148,14 +169,36 @@ class OrderViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Укажите корректный период: начало не позже окончания."}, status=400)
         return Response(sales_report(start, end))
 
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if request.method in ("GET", "HEAD", "OPTIONS") or not kwargs.get("pk"):
+            return
+        order = self.get_object()
+        fulfillment = getattr(order, "fulfillment", None)
+        if fulfillment and fulfillment.checkout_id and self.action in (
+            "evotor_lan", "pay_terminal", "kassa_paid", "prepaid", "move", "move_items",
+        ):
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError("Заказ с сайта оплачивается онлайн и обрабатывается в разделе доставки.")
+        if not order.payment_timing:
+            return  # Existing orders retain their original lifecycle.
+        from rest_framework.exceptions import ValidationError
+        if self.action in ("work_status", "food_status", "drinks_status", "item_status"):
+            if order.payment_timing == "before" and not order.paid_at:
+                raise ValidationError("Приготовление начинается после подтверждения оплаты.")
+        if self.action == "serve" and not order.paid_at:
+            raise ValidationError("Выдать заказ можно только после оплаты.")
+
     def get_queryset(self):
         from django.db.models import Exists, OuterRef, Subquery
 
         from payments.providers import _PROVIDERS
 
-        qs = Order.objects.select_related("client__loyalty").prefetch_related(
+        qs = Order.objects.exclude(status=Order.Status.DELIVERY_DEMO).select_related("client__loyalty", "fulfillment").prefetch_related(
             "items__variant__product__category", "items__modifiers"
         ).annotate(
+            payment_pending_ann=Exists(pending_order_payments(OuterRef("pk"))),
             kassa_waiting_ann=Exists(
                 Payment.objects.filter(
                     order=OuterRef("pk"),
@@ -197,7 +240,7 @@ class OrderViewSet(viewsets.ModelViewSet):
                     **{f"{ready}__isnull": True},  # закрыт, но ещё не готов → показываем
                 )
             )
-            return qs.filter(
+            return qs.exclude(payment_timing="before", paid_at__isnull=True).filter(
                 board, items__variant__product__category__station=st
             ).distinct()
         # лента «К подаче» у официанта: станция готова, но ещё не отнесена (served).
@@ -248,17 +291,55 @@ class OrderViewSet(viewsets.ModelViewSet):
             return OrderCreateSerializer
         return OrderSerializer
 
+    @transaction.atomic
+    def partial_update(self, request, *args, **kwargs):
+        # Financial state is written by the payment and order actions only.
+        self._lock_order(self.get_object().pk)
+        if set(request.data) & {"status", "total", "bonus_spent", "paid_at", "pay_method",
+                                "refunded_at", "closed_at", "closed_by", "fiscal_receipt"}:
+            return Response({"detail": "Используйте действие заказа для изменения оплаты или суммы."}, status=400)
+        return super().partial_update(request, *args, **kwargs)
+
     def create(self, request, *args, **kwargs):
+        return self._create_order(request)
+
+    @action(detail=False, methods=["post"], url_path="tablet-create")
+    def tablet_create(self, request):
+        return self._create_order(request, tablet=True)
+
+    def _create_order(self, request, tablet=False):
         from loyalty.services import LoyaltyError
 
         serializer = OrderCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        request_id = data.get("tablet_request_id") if tablet else None
+        if tablet and request_id is None:
+            return Response({"detail": "Укажите идентификатор отправки."}, status=400)
         try:
             # Заказ, гость и списание — одним целым: не нашёлся гость или
             # бонусов не хватило — заказа нет, бариста поправит и отправит
             # заново, а не получит на доске заказ с полной суммой.
             with transaction.atomic():
+                if tablet:
+                    # Serialize creation and replay within this venue, even before an order exists.
+                    Organization.objects.select_for_update().get(pk=current_organization().pk)
+                    existing = Order.objects.filter(
+                        waiter=request.user, tablet_request_id=request_id,
+                    ).first()
+                    if existing:
+                        return Response(OrderSerializer(existing).data)
+                    site = SiteSettings.load()
+                    table = data.get("table", "")
+                    if site.service_mode == SiteSettings.ServiceMode.COUNTER:
+                        if table or any(line.get("guest") is not None for line in data["items"]):
+                            raise OrderError("На стойке заказ оформляется без стола и мест гостей.")
+                    elif not Table.objects.filter(
+                        name=table, is_active=True,
+                    ).exists():
+                        raise OrderError("Выберите действующий стол.")
+                    if data.get("performer") and resolve_performer(data["performer"]) is None:
+                        raise OrderError("Исполнитель больше недоступен. Выберите другого.")
                 order = create_order(
                     waiter=request.user,
                     items=data["items"],
@@ -266,11 +347,14 @@ class OrderViewSet(viewsets.ModelViewSet):
                     comment=data.get("comment", ""),
                     performer=resolve_performer(data.get("performer"), fallback=request.user),
                 )
+                if tablet:
+                    order.tablet_request_id = request_id
+                    order.save(update_fields=["tablet_request_id"])
                 if data.get("phone"):
                     self._guest_on_create(order, data["phone"], data.get("bonus") or 0)
         except (OrderError, LoyaltyError) as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
-        if order.status == Order.Status.UNPAID:
+        if order.status == Order.Status.UNPAID and SiteSettings.load().kassa != SiteSettings.Kassa.EVOTOR:
             # Стойка с кассой: заказ сразу уходит на кассу. Не дошёл (касса
             # недоступна) — заказ всё равно записан и ждёт в «Ждут оплаты»,
             # бариста отправит его кнопкой «На кассу», когда касса оживёт.
@@ -363,7 +447,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         order = None
         if token:
             order = (
-                Order.objects.prefetch_related("items__variant__product__category", "items__modifiers")
+                Order.objects.select_related("fulfillment").prefetch_related("items__variant__product__category", "items__modifiers")
                 .filter(public_token=token)
                 .first()
             )
@@ -375,14 +459,18 @@ class OrderViewSet(viewsets.ModelViewSet):
         # дошло, спрашиваем банк сами — иначе он увидит оплаченный заказ
         # с кнопкой «оплатить» и заплатит второй раз.
         settle_order(order)
+        from .live_delivery import refresh_tracked_delivery
+
+        refresh_tracked_delivery(order)
         order.refresh_from_db()
         return Response(OrderSerializer(order).data)
 
     @action(detail=False, methods=["post"])
+    @transaction.atomic
     def cancel_request(self, request):
         """Клиент отменяет свою заявку по токену, пока официант её не подтвердил."""
         token = request.data.get("token")
-        order = Order.objects.filter(public_token=token).first() if token else None
+        order = Order.objects.select_for_update().filter(public_token=token).first() if token else None
         if not order:
             return Response(
                 {"detail": "Заказ не найден"}, status=status.HTTP_404_NOT_FOUND
@@ -427,8 +515,10 @@ class OrderViewSet(viewsets.ModelViewSet):
                 {"detail": "Оплата на кассе сейчас недоступна — подойдите к баристе"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if getattr(getattr(order, "fulfillment", None), "checkout_id", None):
+            return Response({"detail": "Заказ с сайта оплачивается онлайн."}, status=400)
         try:
-            order = self._lock_order_for_payment_or_item_edit(order.pk)
+            order = self._lock_order(order.pk)
             start_terminal_payment(order)
         except ProviderRefused:
             # Причину кассы («не приняла API-ключ») гостю не показываем —
@@ -456,7 +546,9 @@ class OrderViewSet(viewsets.ModelViewSet):
                 {"detail": "Заказ не найден"}, status=status.HTTP_404_NOT_FOUND
             )
         # Куда банк вернёт гостя после оплаты: на его же страницу заказа.
-        return_url = request.build_absolute_uri(f"/?token={order.public_token}")
+        fulfillment = getattr(order, "fulfillment", None)
+        path = "/order" if fulfillment and fulfillment.checkout_id else "/"
+        return_url = request.build_absolute_uri(f"{path}?token={order.public_token}")
         try:
             _, url = start_online_payment(
                 order, return_url=return_url, contact=str(request.data.get("contact") or "")
@@ -494,7 +586,10 @@ class OrderViewSet(viewsets.ModelViewSet):
         наличными: заказ у них уже оформлен по QR, а принять деньги и
         пустить его в работу некому.
         """
-        order = self._lock_order_for_payment_or_item_edit(self.get_object().pk)
+        order = self._lock_order(self.get_object().pk)
+        conflict = self._manual_payment_conflict(request, order)
+        if conflict is not None:
+            return conflict
         try:
             record_prepayment(order, self._pay_method(request), user=request.user)
         except PaymentError as e:
@@ -585,6 +680,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["post"], url_path="bonus")
+    @transaction.atomic
     def bonus(self, request, pk=None):
         """Списать бонусы в счёт заказа. 1 бонус = 1 ₽.
 
@@ -597,7 +693,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         from loyalty.serializers import MemberSerializer, normalize_phone
         from loyalty.services import LoyaltyError, attach_guest, redeem
 
-        order = self.get_object()
+        order = self._lock_order(self.get_object().pk)
         site = SiteSettings.load()
         if not site.bonus_enabled or "loyalty" not in features():
             return Response(
@@ -619,6 +715,11 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         staff = request.user.is_authenticated and request.user.is_staff_role
         on_kassa = pending_kassa_payments(order).exists()
+        if Payment.objects.filter(order=order, purpose=Payment.Purpose.ORDER,
+                                  status=Payment.Status.PENDING).exclude(
+            pk__in=pending_kassa_payments(order).values("pk")
+        ).exists():
+            return Response({"detail": "Дождитесь завершения текущей оплаты."}, status=409)
         if on_kassa and not staff:
             return Response(
                 {"detail": "Заказ уже на кассе — бонусы списываются до отправки на кассу"},
@@ -726,7 +827,18 @@ class OrderViewSet(viewsets.ModelViewSet):
             }
         )
 
+    @staticmethod
+    def _items_committed(order):
+        from payments.models import EvotorLanTransfer
+
+        return (order.paid_at is not None
+                or Payment.objects.filter(order=order, purpose=Payment.Purpose.ORDER,
+                                          status=Payment.Status.PENDING).exists()
+                or EvotorLanTransfer.objects.filter(order=order, payload__has_key="positions").exists()
+                or cloud_transfers().filter(order=order, payload__lifecycle=True).exists())
+
     @action(detail=True, methods=["post"], url_path="move_items")
+    @transaction.atomic
     def move_items(self, request, pk=None):
         """Официант переносит отдельные позиции на другой стол (пересела часть
         компании). Позиции уходят в самый ранний открытый заказ целевого стола,
@@ -749,6 +861,14 @@ class OrderViewSet(viewsets.ModelViewSet):
                 {"detail": "Заказ уже на этом столе"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        target_id = (Order.objects.filter(table=table, status=Order.Status.OPEN)
+                     .order_by("created_at").values_list("pk", flat=True).first())
+        locked = {row.pk: row for row in Order.objects.select_for_update()
+                  .filter(pk__in=[order.pk, target_id]).order_by("pk")}
+        order = locked[order.pk]
+        target = locked.get(target_id)
+        if order.status != Order.Status.OPEN or self._items_committed(order):
+            return Response({"detail": "Состав исходного заказа зафиксирован."}, status=409)
         ids = request.data.get("item_ids") or []
         if not ids:
             return Response(
@@ -764,11 +884,8 @@ class OrderViewSet(viewsets.ModelViewSet):
                 order.table = table
                 order.save(update_fields=["table"])
                 return Response(OrderSerializer(order).data)
-            target = (
-                Order.objects.filter(table=table, status=Order.Status.OPEN)
-                .order_by("created_at")
-                .first()
-            )
+            if target and (target.status != Order.Status.OPEN or target.table != table or self._items_committed(target)):
+                return Response({"detail": "Заказ выбранного стола изменился или передан на оплату."}, status=409)
             if target is None:
                 target = Order.objects.create(
                     waiter=order.waiter or request.user,
@@ -854,8 +971,9 @@ class OrderViewSet(viewsets.ModelViewSet):
             and SiteSettings.load().service_mode == SiteSettings.ServiceMode.COUNTER
         )
 
-    def _bulk_station(self, request, station):
-        order = self.get_object()
+    def _bulk_station(self, request, station, order=None):
+        if order is None:
+            order = self.get_object()
         value = request.data.get("status")
         if not self._valid_status(value):
             return Response({"detail": "Неверный статус"}, status=status.HTTP_400_BAD_REQUEST)
@@ -870,12 +988,30 @@ class OrderViewSet(viewsets.ModelViewSet):
         return self._reload_and_respond(order.pk, station)
 
     @action(detail=True, methods=["patch"])
+    @transaction.atomic
     def work_status(self, request, pk=None):
         """Стойка готовит бар при включённых станциях, иначе весь заказ."""
-        if self._counter_uses_stations():
-            return self._bulk_station(request, Category.Station.BAR)
-        order = self.get_object()
+        expected = request.data.get("expected_status")
         value = request.data.get("status")
+        order = self._lock_order(self.get_object().pk)
+        stations = self._counter_uses_stations()
+        if expected is not None:
+            if (expected, value) not in (("new", "in_progress"), ("in_progress", "ready")):
+                return Response({"detail": "Недопустимый переход статуса."}, status=400)
+            if order.status not in (Order.Status.OPEN, Order.Status.AWAITING) or (
+                order.payment_timing == "before" and not order.paid_at
+            ):
+                return Response({"detail": "Заказ уже закрыт или ждёт оплаты."}, status=409)
+            items = list(order.items.all())
+            if stations:
+                items = [item for item in items if item.station == Category.Station.BAR]
+            actual = Order.aggregate_status([item.status for item in items])
+            if actual == value and all(item.status == value for item in items):
+                return Response(OrderSerializer(order).data)
+            if actual != expected:
+                return Response({"detail": "Статус изменился. Обновите заказ."}, status=409)
+        if stations:
+            return self._bulk_station(request, Category.Station.BAR, order=order)
         if not self._valid_status(value):
             return Response({"detail": "Неверный статус"}, status=status.HTTP_400_BAD_REQUEST)
         items = list(order.items.all())
@@ -951,11 +1087,14 @@ class OrderViewSet(viewsets.ModelViewSet):
         return Response(OrderSerializer(order).data)
 
     @action(detail=True, methods=["patch"])
+    @transaction.atomic
     def cancel(self, request, pk=None):
         """Официант: отменить заказ."""
         from loyalty.services import return_for_order
 
-        order = self.get_object()
+        order = self._lock_order(self.get_object().pk)
+        if pending_order_payments(order).filter(provider=tablet_simulator.PROVIDER).exists():
+            return Response({"detail": "Сначала сверьте результат тестового расчёта."}, status=409)
         # Заказ мог лежать на кассе и быть оплаченным там минуту назад —
         # спрашиваем кассу до того, как решать, можно ли его отменить.
         settle_kassa(order)
@@ -980,11 +1119,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         return Response(OrderSerializer(order).data)
 
     @staticmethod
-    def _lock_order_for_payment_or_item_edit(order_id):
-        # Подтверждение кассы блокирует платёж перед обновлением заказа.
-        list(Payment.objects.select_for_update().filter(
-            order_id=order_id, purpose=Payment.Purpose.ORDER, status=Payment.Status.PENDING,
-        ).order_by("pk").values_list("pk", flat=True))
+    def _lock_order(order_id):
         return Order.objects.select_for_update().get(pk=order_id)
 
     @staticmethod
@@ -1029,15 +1164,33 @@ class OrderViewSet(viewsets.ModelViewSet):
             pass  # заказ остаётся на доске с кнопкой «На кассу»
 
     @action(detail=True, methods=["post"], url_path="add_items")
-    @transaction.atomic
     def add_items(self, request, pk=None):
+        return self._add_items(request)
+
+    @action(detail=True, methods=["post"], url_path="tablet-add-items")
+    def tablet_add_items(self, request, pk=None):
+        from rest_framework.fields import UUIDField
+
+        request_id = UUIDField().run_validation(request.data.get("tablet_request_id"))
+        return self._add_items(request, request_id=request_id)
+
+    @transaction.atomic
+    def _add_items(self, request, request_id=None):
         """Официант дописывает позиции в открытый заказ (гость дозаказал)."""
         items_ser = OrderItemCreateSerializer(data=request.data.get("items", []), many=True)
         items_ser.is_valid(raise_exception=True)
         if not items_ser.validated_data:
             return Response({"detail": "Пустой список позиций"}, status=400)
-        order = self._lock_order_for_payment_or_item_edit(self.get_object().pk)
+        order = self._lock_order(self.get_object().pk)
+        if request_id and TabletOrderAddition.objects.filter(
+            order=order, employee=request.user, request_id=request_id,
+        ).exists():
+            return Response(OrderSerializer(order).data)
         counter = SiteSettings.load().service_mode == SiteSettings.ServiceMode.COUNTER
+        if request_id and (counter or not order.table) and any(
+            line.get("guest") is not None for line in items_ser.validated_data
+        ):
+            return Response({"detail": "Места гостей доступны только в заказе за столом."}, status=400)
         try:
             on_kassa = self._prepare_item_edit(request, order, counter=counter)
         except PaymentError as e:
@@ -1048,6 +1201,8 @@ class OrderViewSet(viewsets.ModelViewSet):
             if on_kassa:
                 self._restore_item_edit_kassa(order)
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        if request_id:
+            TabletOrderAddition.objects.create(order=order, employee=request.user, request_id=request_id)
         # новые позиции идут со статусом «новый» — освежаем агрегаты/таймстемпы станций
         order = Order.objects.prefetch_related("items__variant__product__category", "items__modifiers").get(pk=order.pk)
         self._sync_times(order, Category.Station.KITCHEN)
@@ -1060,7 +1215,7 @@ class OrderViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def remove_item(self, request, pk=None):
         """Убрать позицию из заказа и сохранить отмену для сводки стойки."""
-        order = self._lock_order_for_payment_or_item_edit(self.get_object().pk)
+        order = self._lock_order(self.get_object().pk)
         if order.paid_at or order.status not in (Order.Status.OPEN, Order.Status.UNPAID, Order.Status.AWAITING):
             return Response(
                 {"detail": "Отменять позиции можно только до оплаты заказа"},
@@ -1143,14 +1298,17 @@ class OrderViewSet(viewsets.ModelViewSet):
         return Response(OrderSerializer(order).data)
 
     @action(detail=True, methods=["patch"], url_path="item_qty")
+    @transaction.atomic
     def item_qty(self, request, pk=None):
         """Официант меняет количество позиции в открытом заказе (кнопка «+»)."""
-        order = self.get_object()
+        order = self._lock_order(self.get_object().pk)
         if order.status != Order.Status.OPEN:
             return Response(
                 {"detail": "Менять можно только открытый заказ"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if self._items_committed(order):
+            return Response({"detail": "Сумма заказа зафиксирована для оплаты."}, status=409)
         item = order.items.filter(id=request.data.get("item_id")).first()
         if not item:
             return Response(
@@ -1200,7 +1358,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         from core.models import SiteSettings
 
         configured = SiteSettings.load().item_remove_code
-        return bool(configured) and code == configured
+        return bool(configured) and constant_time_compare(code, configured)
 
     @staticmethod
     def _pay_method(request):
@@ -1208,29 +1366,150 @@ class OrderViewSet(viewsets.ModelViewSet):
         method = str(request.data.get("pay_method", "")).strip()
         return method if method in Order.PayMethod.values else Order.PayMethod.CASH
 
+    @staticmethod
+    def _manual_payment_conflict(request, order):
+        from django.conf import settings
+
+        if order.paid_at:
+            return None
+        expected = request.data.get("expected_payable")
+        if expected is not None:
+            try:
+                amount = Decimal(str(expected))
+            except InvalidOperation:
+                amount = None
+            if amount is None or not amount.is_finite() or amount != order.payable:
+                return Response({"detail": "Сумма изменилась. Обновите заказ перед расчётом."}, status=409)
+            if request.get_host().split(":")[0].lower() in settings.EVOTOR_LAN_PAYMENT_HOSTS:
+                return Response({"detail": "Завершите расчёт в веб-версии."}, status=409)
+            if pending_order_payments(order).exists():
+                return Response({"detail": "Расчёт уже начат. Дождитесь подтверждения оплаты."}, status=409)
+        return None
+
     @action(detail=True, methods=["post"])
     @transaction.atomic
     def close(self, request, pk=None):
         """Официант закрывает один заказ (не весь стол), фиксируя способ оплаты."""
-        order = self._lock_order_for_payment_or_item_edit(self.get_object().pk)
+        order = self._lock_order(self.get_object().pk)
+        fulfillment = getattr(order, "fulfillment", None)
+        if fulfillment and fulfillment.checkout_id and fulfillment.method == "delivery":
+            return Response({"detail": "Заказ закроется после доставки."}, status=409)
         if order.status != Order.Status.OPEN:
             return Response(
                 {"detail": "Закрыть можно только открытый заказ"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if self._counter_uses_stations() and any(
-            item.status != Order.StationStatus.READY for item in order.items.all()
+        simulated = tablet_simulator.enabled(request)
+        if simulated and not order.paid_at:
+            return Response({"detail": "Сначала подтвердите тестовую оплату на планшете."}, status=409)
+        expected_payable = request.data.get("expected_payable")
+        require_ready = simulated or request.data.get("require_ready") is True or expected_payable is not None
+        items = list(order.items.all())
+        if (require_ready or order.payment_timing or self._counter_uses_stations()) and (
+            (require_ready and not items) or any(item.status != Order.StationStatus.READY for item in items)
         ):
             return Response(
                 {"detail": "Дождитесь готовности всех позиций перед выдачей."},
                 status=status.HTTP_409_CONFLICT,
             )
+        conflict = self._manual_payment_conflict(request, order)
+        if conflict is not None:
+            return conflict
         try:
             record_manual_payment(order, self._pay_method(request), request.user)
         except PaymentError as e:
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         order.refresh_from_db()
         return Response(OrderSerializer(order).data)
+
+    @action(detail=True, methods=["post"], url_path="payment-request")
+    @transaction.atomic
+    def payment_request(self, request, pk=None):
+        if not tablet_simulator.enabled(request):
+            raise NotFound()
+        order = self._lock_order(self.get_object().pk)
+        replace = request.data.get("replace")
+        if replace is not None:
+            replace = serializers.UUIDField().run_validation(replace)
+        try:
+            row = payment_requests.request_payment(order, replace)
+        except PaymentError as exc:
+            return Response({"detail": str(exc)}, status=409)
+        return Response(payment_requests.describe(row, order))
+
+    @action(detail=False, methods=["post"], url_path="payment-queue")
+    @transaction.atomic
+    def payment_queue(self, request):
+        if not tablet_simulator.enabled(request):
+            raise NotFound()
+        verify_active_command(request, request.data, "payment-queue")
+        rows = PaymentRequest.objects.filter(order__status=Order.Status.OPEN).select_related(
+            "order", "payment",
+        ).prefetch_related("order__items__modifiers").order_by("requested_at")[:100]
+        return Response([payment_requests.describe(row, row.order) for row in rows])
+
+    @action(detail=True, methods=["get", "post"], url_path="tablet-payment")
+    @transaction.atomic
+    def tablet_payment(self, request, pk=None):
+        if not tablet_simulator.enabled(request):
+            raise NotFound()
+        order = self.get_object()
+        if request.method == "GET":
+            payment = tablet_simulator.latest_attempt(order)
+            row = PaymentRequest.objects.filter(order=order).select_related("payment").first()
+        else:
+            command = request.data.get("action")
+            fields = {}
+            if command == "reconcile":
+                data = TabletPaymentReconcileSerializer(data=request.data)
+            elif command == "start":
+                data = TabletPaymentStartSerializer(data=request.data)
+            else:
+                return Response({"detail": "Неизвестное действие расчёта."}, status=400)
+            data.is_valid(raise_exception=True)
+            fields.update(data.validated_data)
+            public_id = request.data.get("request_id")
+            if public_id is not None:
+                public_id = serializers.UUIDField().run_validation(public_id)
+                suffix = (f'{fields["scenario"]}:{fields["method"]}' if command == "start"
+                          else str(fields["attempt_id"]))
+                verify_active_command(request, request.data.get("proof"), f"payment-{command}:{public_id}:{suffix}")
+            order = self._lock_order(order.pk)
+            row = PaymentRequest.objects.filter(order=order).select_related("payment").first()
+            if row is not None and row.request_id != public_id:
+                return Response({"detail": "Откройте актуальный запрос с главного планшета."}, status=409)
+            if public_id is not None and row is None:
+                return Response({"detail": "Запрос расчёта больше недоступен."}, status=409)
+            try:
+                if command == "reconcile":
+                    if row and row.payment_id != fields["attempt_id"]:
+                        raise PaymentError("Попытка расчёта изменилась.")
+                    payment = tablet_simulator.reconcile(order, user=request.user, **fields)
+                else:
+                    amount = fields.pop("expected_payable")
+                    if row:
+                        if row.payment_id is None and payment_requests.describe(row, order)["state"] != "waiting":
+                            raise PaymentError("Состав или сумма изменились. Запросите расчёт заново в браузере.")
+                        if amount != row.amount:
+                            raise PaymentError("Сумма изменилась. Запросите расчёт заново в браузере.")
+                        fields["key"] = row.request_id
+                    payment = tablet_simulator.start(order, amount=amount, user=request.user, **fields)
+                    if row and row.payment_id is None:
+                        row.payment = payment
+                        row.save(update_fields=["payment"])
+            except PaymentError as exc:
+                return Response({"detail": str(exc)}, status=409)
+            order.refresh_from_db()
+            if row:
+                row.refresh_from_db()
+        return Response({
+            "state": tablet_simulator.attempt_state(payment),
+            "attempt_id": payment.pk if payment else None,
+            "attempt_amount": format(payment.amount, ".2f") if payment else None,
+            "can_reconcile": bool(payment and payment.status == Payment.Status.PENDING),
+            "payment_request": payment_requests.describe(row, order),
+            "order": OrderSerializer(order).data,
+        })
 
     @action(detail=True, methods=["post"], url_path="pay_terminal")
     @transaction.atomic
@@ -1240,7 +1519,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         Результат (оплачено/отказ) применяется отдельно: сейчас — дев-ручкой
         pay_result, в бою — вебхуком провайдера (payments.services.apply_payment_result).
         """
-        order = self._lock_order_for_payment_or_item_edit(self.get_object().pk)
+        order = self._lock_order(self.get_object().pk)
         method = str(request.data.get("method", Payment.Method.CARD))
         try:
             start_terminal_payment(order, method=method)
@@ -1281,15 +1560,16 @@ class OrderViewSet(viewsets.ModelViewSet):
         return Response({"confirmed": outcome, "order": OrderSerializer(order).data})
 
     @action(detail=True, methods=["post"], url_path="pay_result")
+    @transaction.atomic
     def pay_result(self, request, pk=None):
         """Применить результат оплаты с терминала (эмуляция / ручное подтверждение).
 
         В проде это место занимает вебхук провайдера; ручка оставлена для
         дев-эмуляции и как резервный ручной ввод результата кассиром.
         """
-        order = self.get_object()
+        order = self._lock_order(self.get_object().pk)
         payment = (
-            Payment.objects.filter(order=order, status=Payment.Status.PENDING)
+            pending_order_payments(order).exclude(provider=tablet_simulator.PROVIDER)
             .order_by("-created_at")
             .first()
         )
@@ -1305,6 +1585,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         return Response(OrderSerializer(order).data)
 
     @action(detail=False, methods=["post"])
+    @transaction.atomic
     def close_table(self, request):
         """Официант закрывает счёт: все открытые заказы стола → закрыт."""
         table = str(request.data.get("table", "")).strip()
@@ -1314,9 +1595,17 @@ class OrderViewSet(viewsets.ModelViewSet):
             )
         method = self._pay_method(request)
         # по заказу: закрываем и создаём Payment на каждый (единый реестр платежей)
-        open_orders = list(Order.objects.filter(table=table, status=Order.Status.OPEN))
-        for order in open_orders:
-            record_manual_payment(order, method, request.user)
+        open_orders = list(Order.objects.select_for_update().filter(table=table, status=Order.Status.OPEN).order_by("pk"))
+        if cloud_transfers().filter(order_id__in=[order.pk for order in open_orders]).exists():
+            return Response({"detail": "Заказы Эвотора выдаются отдельно после оплаты и готовности."}, status=400)
+        if tablet_simulator.enabled(request) and any(not order.paid_at for order in open_orders):
+            return Response({"detail": "Сначала подтвердите тестовую оплату на планшете."}, status=409)
+        try:
+            for order in open_orders:
+                record_manual_payment(order, method, request.user)
+        except PaymentError as exc:
+            transaction.set_rollback(True)
+            return Response({"detail": str(exc)}, status=400)
         return Response({"table": table, "closed": len(open_orders)})
 
 

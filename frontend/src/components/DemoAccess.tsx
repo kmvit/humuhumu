@@ -11,7 +11,7 @@ export default function DemoAccess({
   placement,
 }: {
   accounts: DemoAccount[];
-  placement: "header" | "login";
+  placement: "header" | "login" | "owner";
 }) {
   const { login } = useAuth();
   const [open, setOpen] = useState(false);
@@ -42,8 +42,8 @@ export default function DemoAccess({
       ) : (
         <section className="demo-access-panel" aria-label="Демо-доступы">
           <div className="demo-access-panel-head">
-            <strong>Попробовать демо</strong>
-            <span>Выберите роль для входа</span>
+            <strong>{placement === "owner" ? "Демо кабинета владельца" : "Попробовать демо"}</strong>
+            <span>{placement === "owner" ? "Продажи, склад и отчёты кофейни «Компас»" : "Выберите роль для входа"}</span>
           </div>
           <div className="demo-access-roles">
             {accounts.map((account) => (
@@ -54,11 +54,15 @@ export default function DemoAccess({
                 disabled={!!busy}
                 onClick={() => enter(account)}
               >
-                {busy === account.username ? <Icon name="spark" size={15} /> : account.label}
+                {busy === account.username
+                  ? <Icon name="spark" size={15} />
+                  : placement === "owner" ? "Войти как владелец" : account.label}
               </button>
             ))}
           </div>
-          <span className="demo-access-password">Общий пароль: <strong>{accounts[0].password}</strong></span>
+          {placement === "login" && (
+            <span className="demo-access-password">Общий пароль: <strong>{accounts[0].password}</strong></span>
+          )}
           {error && <p className="error" role="alert">{error}</p>}
         </section>
       )}

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from django.db.models import Case, F, When
+
 from .acquiring import acquirer_class, NoAcquirer
 from .models import Payment
 from .providers import is_kassa, provider_class
@@ -50,12 +52,14 @@ MONEY_IN = (Payment.Status.SUCCEEDED, Payment.Status.REFUNDED)
 def day_journal(day) -> dict:
     """Все платежи по заказам за день и итоги по каналам."""
     payments = (
-        Payment.objects.filter(
-            created_at__date=day,
+        Payment.objects.annotate(
+            journal_at=Case(When(review_reason="", then=F("created_at")), default=F("updated_at"))
+        ).filter(
+            journal_at__date=day,
             purpose__in=(Payment.Purpose.ORDER, Payment.Purpose.REFUND),
         )
         .select_related("order", "confirmed_by")
-        .order_by("-created_at")
+        .order_by("-journal_at")
     )
 
     totals = {"cash": Decimal(0), "card_kassa": Decimal(0), "online": Decimal(0),
@@ -79,14 +83,14 @@ def day_journal(day) -> dict:
         order = p.order
         rows.append({
             "id": p.pk,
-            "created_at": p.created_at,
+            "created_at": p.journal_at,
             "order": order.pk if order else None,
             "order_number": (order.daily_number or order.pk) if order else None,
             "customer_name": order.customer_name if order else "",
             "amount": p.amount,
             "refund": refund,
             "status": p.status,
-            "status_display": p.get_status_display(),
+            "status_display": f"Нужна сверка · {p.review_reason}" if p.review_reason else p.get_status_display(),
             "method": p.method,
             "method_display": p.get_method_display() if p.method else "",
             "channel": channel,
@@ -125,6 +129,7 @@ def day_orders(day) -> list[dict]:
     ).order_by("-created_at")
     orders = (
         Order.objects.filter(created_at__date=day)
+        .exclude(status=Order.Status.DELIVERY_DEMO)
         .annotate(
             pay_provider=Subquery(paid.values("provider")[:1]),
             pay_method_real=Subquery(paid.values("method")[:1]),

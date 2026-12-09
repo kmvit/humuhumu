@@ -4,7 +4,8 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.utils import timezone
-from rest_framework import status, viewsets
+from django.db.models import Q
+from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
@@ -42,13 +43,20 @@ from .services import (
     update_member,
     user_name,
 )
+from .work import change_work_shift, current_work_member, work_state
+
+
+class WorkShiftCommandSerializer(serializers.Serializer):
+    action = serializers.ChoiceField(choices=("open", "close"))
+    member_id = serializers.IntegerField(min_value=1)
+    order_snapshot = serializers.RegexField(r"\A[0-9a-f]{64}\Z", required=False)
 
 
 class ShiftViewSet(viewsets.ViewSet):
     """Смены: состав рабочего дня, выручка и расчёт оплаты.
 
     Состав смены ставит менеджер (роль «Склад») или админ. Остальной персонал
-    только смотрит: свои смены, кто с ними в смене и выручку дня.
+    смотрит свои смены и отмечает фактическое начало и конец работы.
     """
 
     permission_classes = [IsStaffRole, RequiresShifts]
@@ -178,6 +186,18 @@ class ShiftViewSet(viewsets.ViewSet):
             )
         return self._day_response(request, day)
 
+    @action(detail=False, methods=["get", "post"], url_path="work")
+    def work(self, request):
+        if request.method == "GET":
+            today = timezone.localdate()
+            return Response(work_state(request.user, current_work_member(request.user, today), today))
+        command = WorkShiftCommandSerializer(data=request.data)
+        command.is_valid(raise_exception=True)
+        state, conflict = change_work_shift(request.user, command.validated_data)
+        if conflict:
+            return Response({"detail": conflict, "work_shift": state}, status=status.HTTP_409_CONFLICT)
+        return Response(state)
+
     @action(detail=False, methods=["get"])
     def month(self, request):
         """Календарь: все смены месяца (?month=ГГГГ-ММ, по умолчанию текущий)."""
@@ -261,9 +281,10 @@ class ShiftViewSet(viewsets.ViewSet):
         весь персонал: поле не должно молчать из-за забывчивости менеджера.
         """
         day = timezone.localdate()
-        shift = Shift.objects.filter(date=day).first()
         in_shift = set(
-            shift.members.values_list("user_id", flat=True) if shift else []
+            ShiftMember.objects.filter(work_ended_at__isnull=True)
+            .filter(Q(shift__date=day) | Q(work_started_at__isnull=False))
+            .values_list("user_id", flat=True)
         )
         users = User.tenant.filter(
             is_active=True,
@@ -319,7 +340,10 @@ class ShiftViewSet(viewsets.ViewSet):
                 is_senior=bool(extra.get("is_senior")),
             )
         else:
-            remove_member(worker, day)
+            try:
+                remove_member(worker, day)
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
         return self._day_response(request, day)
 
     @staticmethod

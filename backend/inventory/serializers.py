@@ -2,6 +2,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from django.db import transaction
 from rest_framework import serializers
+from rest_framework.reverse import reverse
 
 from .models import (
     PurchaseLine,
@@ -382,6 +383,12 @@ class ReceiptScanSerializer(serializers.ModelSerializer):
     """Скан чека: загрузка фото (image) + чтение статуса и черновика (parsed)."""
 
     status_display = serializers.CharField(source="get_status_display", read_only=True)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["image"] = reverse("receipt-scan-image", args=[instance.pk],
+                                request=self.context.get("request")) if instance.image else None
+        return data
 
     class Meta:
         model = ReceiptScan

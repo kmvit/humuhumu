@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth";
 import { useSite, useFeature } from "../site";
 import { ApiError, post } from "../api";
@@ -9,6 +9,10 @@ import DemoAccess from "../components/DemoAccess";
 export default function Login() {
   const { login, register } = useAuth();
   const site = useSite();
+  const [searchParams] = useSearchParams();
+  const demoOwner = searchParams.get("demo") === "owner"
+    ? site?.demo_access?.find((account) => account.username === "demo_admin")
+    : undefined;
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -94,7 +98,11 @@ export default function Login() {
         </div>
 
         {mode === "login" && site?.demo_access?.length ? (
-          <DemoAccess placement="login" accounts={site.demo_access} />
+          demoOwner ? (
+            <DemoAccess placement="owner" accounts={[demoOwner]} />
+          ) : (
+            <DemoAccess placement="login" accounts={site.demo_access} />
+          )
         ) : null}
 
         {registered ? (

@@ -1,5 +1,12 @@
+from django import forms
 from django.contrib import admin
+from django.core.exceptions import PermissionDenied
+from django.db import models
+from django.http import Http404
+from django.urls import path, reverse
+from django.utils.html import format_html
 
+from .files import download_scan_image
 from .models import (
     PurchaseLine,
     PurchaseList,
@@ -88,7 +95,27 @@ class StockMovementAdmin(admin.ModelAdmin):
 class ReceiptScanAdmin(admin.ModelAdmin):
     list_display = ("id", "status", "created_by", "receipt", "created_at")
     list_filter = ("status",)
-    readonly_fields = ("parsed", "error", "created_at", "updated_at")
+    readonly_fields = ("original_image", "parsed", "error", "created_at", "updated_at")
+    formfield_overrides = {models.ImageField: {"widget": forms.FileInput}}
+
+    @admin.display(description="Сохранённое фото")
+    def original_image(self, obj):
+        if not obj or not obj.image:
+            return "—"
+        url = reverse("admin:inventory_receiptscan_image", args=[obj.pk])
+        return format_html('<a href="{}">Скачать фото</a>', url)
+
+    def get_urls(self):
+        return [path("<int:pk>/image/", self.admin_site.admin_view(self.download_image),
+                     name="inventory_receiptscan_image")] + super().get_urls()
+
+    def download_image(self, request, pk):
+        scan = self.get_object(request, str(pk))
+        if scan is None:
+            raise Http404
+        if not self.has_view_or_change_permission(request, scan):
+            raise PermissionDenied
+        return download_scan_image(scan)
 
 
 @admin.register(ScanQuota)

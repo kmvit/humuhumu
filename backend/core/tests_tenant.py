@@ -4,6 +4,9 @@
 опасность появляется ровно тогда, когда в базе их два — и проверять надо
 именно этот случай, а не «работает как раньше».
 """
+from unittest.mock import patch
+
+from django.db import OperationalError
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -64,6 +67,13 @@ class TwoOrganizationsTests(TestCase):
         set_current_organization(None)
         with self.assertRaises(NoOrganizationSelected):
             current_organization()
+
+    def test_database_error_cannot_remove_tenant_filter(self):
+        with organization_context(None), patch.object(
+            Organization.objects, "order_by", side_effect=OperationalError("database unavailable")
+        ):
+            with self.assertRaises(OperationalError):
+                Product.objects.all()
 
     def test_settings_are_separate(self):
         with organization_context(self.a):

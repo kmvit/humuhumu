@@ -13,33 +13,43 @@ const TOKEN_KEY = "humu_order_token";
 
 export const readOrderToken = () => localStorage.getItem(TOKEN_KEY);
 
-export function useTrackedOrder() {
-  const [token, setToken] = useState<string | null>(() => readOrderToken());
+export function useTrackedOrder(enabled = true, external = false) {
+  const storageKey = external ? "humu_external_order_token" : TOKEN_KEY;
+  const [token, setToken] = useState<string | null>(() => {
+    if (!enabled) return null;
+    const returnedToken = external ? new URLSearchParams(location.search).get("token") : null;
+    return returnedToken || localStorage.getItem(storageKey);
+  });
   const [order, setOrder] = useState<Order | null>(null);
 
   const forget = useCallback(() => {
-    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(storageKey);
+    if (external && new URLSearchParams(location.search).has("token")) {
+      const url = new URL(location.href);
+      url.searchParams.delete("token");
+      history.replaceState(history.state, "", url);
+    }
     setToken(null);
     setOrder(null);
-  }, []);
+  }, [storageKey, external]);
 
   /** Запомнить только что оформленный заказ и начать за ним следить. */
   const track = useCallback((placed: Order) => {
     if (!placed.public_token) return;
-    localStorage.setItem(TOKEN_KEY, placed.public_token);
+    localStorage.setItem(storageKey, placed.public_token);
     setToken(placed.public_token);
     setOrder(placed);
-  }, []);
+  }, [storageKey]);
 
   const reload = useCallback(async () => {
-    const t = readOrderToken();
+    const t = token;
     if (!t) return;
     try {
       setOrder(await get<Order>(`/orders/track/?token=${t}`));
     } catch {
       /* следующий опрос подхватит */
     }
-  }, []);
+  }, [token]);
 
   useEffect(() => {
     if (!token) {

@@ -568,6 +568,8 @@ class BaristaOrderKassaTests(KassaBase):
         self.aqsi.paid(Payment.objects.get(order=order).external_id)
         self.age(order)
         settle_order(order)
+        self.assertEqual(self.client.post(f"/api/orders/{order.pk}/close/").status_code, 409)
+        order.items.update(status=Order.StationStatus.READY)
         response = self.client.post(f"/api/orders/{order.pk}/close/", {"pay_method": "card"})
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data["status"], Order.Status.PAID)

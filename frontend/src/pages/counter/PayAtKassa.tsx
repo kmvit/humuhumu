@@ -4,6 +4,7 @@ import Icon from "../../components/Icon";
 import Modal from "../../components/ui/Modal";
 import { useToast } from "../../components/ui/Toast";
 import { ApiError, post } from "../../api";
+import { useSite } from "../../site";
 import type { Order } from "../../types";
 
 const money = (v: string | number) => Number(v).toLocaleString("ru", { maximumFractionDigits: 2 });
@@ -122,11 +123,10 @@ export default function PayAtKassa({
           ) : (
             <>
               <p className="muted m-0">
-                Заказ не дошёл до кассы — касса не ответила. Проверьте, что она включена и в
-                сети, и отправьте ещё раз.
+                Проверьте заказ на кассе. Если его там нет, нажмите «Оплатить».
               </p>
               <button className="btn block" disabled={busy} onClick={() => onResend(order)}>
-                <Icon name="cash" size={18} /> Отправить на кассу ещё раз
+                <Icon name="cash" size={18} /> Оплатить
               </button>
             </>
           )}
@@ -165,6 +165,7 @@ export default function PayAtKassa({
 */
 export function KassaResync() {
   const toast = useToast();
+  const site = useSite();
   const [busy, setBusy] = useState(false);
 
   async function resync() {
@@ -177,6 +178,8 @@ export function KassaResync() {
       setBusy(false);
     }
   }
+
+  if (!site?.kassa_payment || site.evotor_cloud) return null;
 
   return (
     <button className="btn sm ghost block" disabled={busy} onClick={resync}>

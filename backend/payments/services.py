@@ -14,7 +14,7 @@ from django.utils import timezone
 from orders.models import Order
 from orders.services import start_order
 
-from .acquiring import AcquiringError, get_acquirer
+from .acquiring import AcquiringError, acquirers, get_acquirer
 from .models import Payment
 from .providers import KassaError, get_provider, is_kassa, kassa_only
 
@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 class PaymentError(Exception):
     pass
+
+
+def pending_order_payments(order):
+    return Payment.objects.filter(order=order, purpose=Payment.Purpose.ORDER, status=Payment.Status.PENDING)
 
 
 def accrue_bonuses(order: Order) -> None:
@@ -44,15 +48,18 @@ def record_manual_payment(order: Order, method: str, user=None) -> Order:
     Создаёт запись платежа и закрывает заказ — чтобы у каждого оплаченного
     заказа был Payment (единый реестр), как и при оплате через терминал.
     """
+    if order.payment_timing and not order.is_ready:
+        raise PaymentError("Сначала отметьте заказ готовым.")
     pm = method if method in Payment.Method.values else Payment.Method.CASH
     # Предоплаченный заказ закрывается без второго платежа: деньги уже
     # в реестре. Иначе выручка дня удвоилась бы на каждом таком заказе.
     if order.paid_at is None:
+        if pending_order_payments(order).exists():
+            raise PaymentError("Расчёт уже начат. Дождитесь подтверждения оплаты.")
         if kassa_only():
             # «Выдал, взял картой» без кассы — это деньги без чека. На
             # стойке с кассой неоплаченный заказ отправляют на кассу.
             raise PaymentError("Оплата принимается только через кассу — отправьте заказ на кассу")
-        drop_kassa_orders(order)
         Payment.objects.create(
             purpose=Payment.Purpose.ORDER,
             status=Payment.Status.SUCCEEDED,
@@ -91,6 +98,14 @@ def refund_order(order: Order, *, user=None, return_to_stock: bool = False) -> O
     Карту возвращает банк, наличные — кассир из ящика: нам остаётся
     записать, что деньги отданы, иначе в кассе будет недостача.
     """
+    order = Order.objects.select_for_update().get(pk=order.pk)
+    fulfillment = getattr(order, "fulfillment", None)
+    if fulfillment and fulfillment.checkout_id and fulfillment.method == "delivery":
+        from orders.live_delivery import FINAL_STATUSES
+
+        dispatch = getattr(fulfillment, "yandex_dispatch", None)
+        if dispatch and dispatch.claim_id and dispatch.provider_status not in FINAL_STATUSES:
+            raise PaymentError("Сначала завершите или отмените заявку в Яндекс Доставке и обновите её статус.")
     if order.paid_at is None:
         raise PaymentError("Заказ не оплачен — возвращать нечего")
     if order.status == Order.Status.REFUNDED:
@@ -103,6 +118,8 @@ def refund_order(order: Order, *, user=None, return_to_stock: bool = False) -> O
             order=order, purpose=Payment.Purpose.ORDER, status=Payment.Status.SUCCEEDED
         )
     )
+    if any(payment.review_reason for payment in paid):
+        raise PaymentError("По заказу есть поступление для сверки. Проверьте журнал платежей перед возвратом.")
     if not paid:
         raise PaymentError("По заказу нет успешного платежа")
 
@@ -269,6 +286,7 @@ def settle_kassa_refund(refund: Payment) -> bool:
     from users.models import User
 
     with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=refund.order_id)
         fresh = Payment.objects.select_for_update().filter(pk=refund.pk).first()
         if (
             fresh is None
@@ -321,7 +339,6 @@ def settle_kassa_refund(refund: Payment) -> bool:
             original.status = Payment.Status.REFUNDED
             original.save(update_fields=["status", "updated_at"])
 
-        order = Order.objects.select_for_update().get(pk=fresh.order_id)
         still = kassa_refunds(order).filter(status=Payment.Status.PENDING).exists()
         if order.status != Order.Status.REFUNDED and not still:
             user = User.objects.filter(pk=meta.get("user")).first() if meta.get("user") else None
@@ -384,6 +401,8 @@ def record_prepayment(order: Order, method: str, user=None) -> Order:
     # означала бы деньги без чека и заказ, который касса не видела.
     if kassa_only():
         raise PaymentError("Оплата принимается только через кассу — отправьте заказ на кассу")
+    if order.paid_at or pending_order_payments(order).exists():
+        raise PaymentError("Расчёт уже начат. Дождитесь подтверждения оплаты.")
 
     pm = method if method in Payment.Method.values else Payment.Method.CASH
     Payment.objects.create(
@@ -409,6 +428,18 @@ def record_prepayment(order: Order, method: str, user=None) -> Order:
 
 
 def start_terminal_payment(order: Order, method: str = Payment.Method.CARD) -> Payment:
+    try:
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            payment = _start_terminal_payment(locked, method)
+            order.status = locked.status
+            return payment
+    except ProviderRefused as exc:
+        note_payment_error(exc.provider, str(exc), order)
+        raise
+
+
+def _start_terminal_payment(order: Order, method: str) -> Payment:
     """Отправить заказ на кассу: создать платёж и положить заказ на кассу.
 
     Два случая. Официант в зале отправляет открытый счёт — заказ уходит
@@ -427,7 +458,14 @@ def start_terminal_payment(order: Order, method: str = Payment.Method.CARD) -> P
     if method not in Payment.Method.values:
         method = Payment.Method.CARD
 
+    from core.models import SiteSettings
+    if SiteSettings.load().kassa == SiteSettings.Kassa.EVOTOR:
+        raise PaymentError("Отправьте заказ через подключение Эвотора.")
+    if order.payment_timing == "after" and not order.is_ready:
+        raise PaymentError("Сначала приготовьте заказ и отметьте «Готов».")
     provider = get_provider()
+    if pending_order_payments(order).exclude(pk__in=pending_kassa_payments(order).values("pk")).exists():
+        raise PaymentError("Расчёт уже начат. Дождитесь подтверждения оплаты.")
     waiting = pending_kassa_payments(order).filter(provider=provider.name).first()
     if waiting is not None and waiting.amount == order.payable:
         return waiting
@@ -454,10 +492,9 @@ def start_terminal_payment(order: Order, method: str = Payment.Method.CARD) -> P
         )
         # Владельцу — в панель «Касса»: бариста ошибку видит, а гость,
         # нажавший «Оплатить на кассе», — только общую фразу.
-        note_payment_error(provider.name, str(e), order)
         raise ProviderRefused(provider.name, str(e)) from e
     note_payment_ok(provider.name)
-    if order.status == Order.Status.OPEN:
+    if order.status == Order.Status.OPEN and not order.payment_timing:
         order.status = Order.Status.AWAITING
         order.save(update_fields=["status"])
     logger.info(
@@ -471,12 +508,7 @@ def pending_kassa_payments(order: Order):
     """Платежи заказа, которые сейчас лежат на кассе и ждут оплаты."""
     from .providers import _PROVIDERS
 
-    return Payment.objects.filter(
-        order=order,
-        purpose=Payment.Purpose.ORDER,
-        status=Payment.Status.PENDING,
-        provider__in=list(_PROVIDERS),
-    )
+    return pending_order_payments(order).filter(provider__in=list(_PROVIDERS))
 
 
 def drop_kassa_orders(order: Order, *, keep: Payment | None = None) -> None:
@@ -597,6 +629,13 @@ class ProviderRefused(PaymentError):
         self.provider = provider
 
 
+def pending_online_attempts(order):
+    return Payment.objects.filter(
+        order=order, purpose=Payment.Purpose.ORDER, status=Payment.Status.PENDING,
+        provider__in=[bank.name for bank in acquirers()],
+    )
+
+
 def start_online_payment(
     order: Order, *, return_url: str, contact: str = ""
 ) -> tuple[Payment, str]:
@@ -609,6 +648,11 @@ def start_online_payment(
     Отказ банка запоминается для владельца уже ПОСЛЕ отката транзакции:
     внутри неё запись откатилась бы вместе с платежом.
     """
+    # Old links can outlive the background polling window. On an explicit retry
+    # consult the bank before reusing an expired link or opening a new attempt.
+    pending = pending_online_attempts(order)
+    for previous in pending.filter(updated_at__lte=timezone.now() - SETTLE_EVERY):
+        settle_payment(previous)
     # Контакт для чека — до транзакции: отказ банка откатил бы его, и гостя
     # спросили бы снова. И запрос к банку «нужен ли чек» держать открытую
     # транзакцию не должен.
@@ -642,15 +686,15 @@ def start_online_payment(
 def _start_online_payment(order: Order, *, return_url: str) -> tuple[Payment, str]:
     """Создать платёж у банка и вернуть ссылку для гостя.
 
-    Заказ в «к оплате» здесь НЕ переводим, в отличие от терминала: гость
-    может закрыть страницу банка и вернуться платить наличными, а заказ,
-    зависший в «к оплате», официант закрыть не сможет. Статус меняется
-    только по факту оплаты — в apply_payment_result.
+    Статус заказа меняется после подтверждения оплаты. Пока банк не
+    сообщил результат, запись незавершённого платежа блокирует новый расчёт.
     """
     # Состав мог измениться, пока гость вводил контакт для чека.
     order = Order.objects.select_for_update().get(pk=order.pk)
     if order.status not in ONLINE_PAYABLE or order.paid_at:
         raise PaymentError("Оплатить можно только незакрытый заказ")
+    if pending_kassa_payments(order).exists():
+        raise PaymentError("Заказ уже на кассе. Дождитесь подтверждения оплаты.")
 
     # Выключатель владельца проверяем и здесь, а не только прячем кнопку:
     # ручка публичная, и старая вкладка гостя дошла бы до банка.
@@ -663,6 +707,15 @@ def _start_online_payment(order: Order, *, return_url: str) -> tuple[Payment, st
     if not acquirer.configured():
         raise ProviderRefused(acquirer.name, "Не заданы доступы к банку")
 
+    pending = pending_online_attempts(order).order_by("pk")
+    existing = list(pending[:2])
+    if existing:
+        previous = existing[0]
+        if (len(existing) == 1 and previous.checkout_url and previous.amount == order.payable
+                and previous.provider == acquirer.name):
+            return previous, previous.checkout_url
+        raise PaymentError("У заказа уже есть попытка оплаты. Дождитесь подтверждения банка.")
+
     payment = Payment.objects.create(
         purpose=Payment.Purpose.ORDER,
         status=Payment.Status.PENDING,
@@ -673,6 +726,8 @@ def _start_online_payment(order: Order, *, return_url: str) -> tuple[Payment, st
     )
     try:
         url = acquirer.create(payment, return_url=return_url)
+        payment.checkout_url = url
+        payment.save(update_fields=["checkout_url"])
         logger.info(
             "Онлайн-оплата начата: платёж %s, заказ %s, %s ₽, банк %s",
             payment.pk, order.pk, payment.amount, acquirer.name,
@@ -764,19 +819,38 @@ def payment_health(provider: str) -> dict | None:
     return {"error": row.error, "at": row.error_at, "order": row.error_order}
 
 
-@transaction.atomic
-def apply_payment_result(payment: Payment, *, success: bool, fiscal_receipt: str = "", user=None) -> Order:
+def apply_payment_result(payment: Payment, *, success: bool, fiscal_receipt: str = "", user=None, keep_open=False) -> Order:
     """Применить результат оплаты (успех/отказ) к платежу и заказу.
 
     Успех: заказ → оплачен, фиксируем способ и фискальный чек.
     Отказ/отмена: заказ возвращается в «открыт» — можно повторить или взять нал.
     Эту функцию вызывает и дев-эмуляция, и будущий вебхук провайдера.
     """
-    order = payment.order
+    order, _ = _apply_result_once(payment, success, fiscal_receipt, user, keep_open)
+    return order
+
+
+@transaction.atomic
+def _apply_result_once(payment, success, fiscal_receipt, user=None, keep_open=False):
+    # Serialize all payment and cancellation paths on the order before the payment.
+    order = Order.objects.select_for_update().get(pk=payment.order_id) if payment.order_id else None
+    payment = Payment.objects.select_for_update().filter(pk=payment.pk).first()
+    if payment is None or payment.status != Payment.Status.PENDING:
+        return order, False
     if success:
         payment.status = Payment.Status.SUCCEEDED
         payment.fiscal_receipt = fiscal_receipt or payment.fiscal_receipt
-        payment.save(update_fields=["status", "fiscal_receipt", "updated_at"])
+        if order:
+            if order.status == Order.Status.CANCELLED:
+                payment.review_reason = "Оплата пришла после отмены заказа"
+            elif order.paid_at or order.status in (Order.Status.PAID, Order.Status.REFUNDED):
+                payment.review_reason = "Дополнительное поступление по оплаченному заказу"
+            elif payment.amount != order.payable:
+                payment.review_reason = "Сумма платежа отличается от суммы заказа"
+        payment.save(update_fields=["status", "fiscal_receipt", "review_reason", "updated_at"])
+        if payment.review_reason:
+            logger.warning("Платёж %s, заказ %s: %s", payment.pk, order.pk, payment.review_reason)
+            return order, True
         if order:
             order.paid_at = timezone.now()
             order.pay_method = (
@@ -792,6 +866,13 @@ def apply_payment_result(payment: Payment, *, success: bool, fiscal_receipt: str
                 # и убрать карточку с доски, по которой бариста работает.
                 order.save(update_fields=["paid_at", "pay_method", "fiscal_receipt"])
                 start_order(order)
+            elif keep_open or order.payment_timing:
+                # A counter receipt pays for the order; handing it out is a separate action.
+                from orders.services import next_daily_number
+                order.status = Order.Status.OPEN
+                if order.daily_number is None:
+                    order.daily_number = next_daily_number()
+                order.save(update_fields=["status", "daily_number", "paid_at", "pay_method", "fiscal_receipt"])
             else:
                 order.status = Order.Status.PAID
                 order.closed_by = user
@@ -811,7 +892,7 @@ def apply_payment_result(payment: Payment, *, success: bool, fiscal_receipt: str
         if order and order.status == Order.Status.AWAITING:
             order.status = Order.Status.OPEN
             order.save(update_fields=["status"])
-    return order
+    return order, True
 
 
 # Как часто позволено спрашивать банк об одном и том же платеже. Гость
@@ -842,14 +923,8 @@ def apply_bank_result(payment: Payment, result) -> bool:
 
     Возвращает True, если статус платежа изменился именно этим вызовом.
     """
-    with transaction.atomic():
-        fresh = Payment.objects.select_for_update().filter(pk=payment.pk).first()
-        if fresh is None or fresh.status != Payment.Status.PENDING:
-            return False
-        apply_payment_result(
-            fresh, success=result.success, fiscal_receipt=result.fiscal_receipt
-        )
-    return True
+    _, changed = _apply_result_once(payment, result.success, result.fiscal_receipt)
+    return changed
 
 
 def confirm_kassa_paid(order: Order, method: str | None, user) -> str:
@@ -865,11 +940,16 @@ def confirm_kassa_paid(order: Order, method: str | None, user) -> str:
     опрос мог увидеть оплату в ту же секунду, и заказ закрылся бы дважды.
     С кассы заказ не снимаем — там он, скорее всего, уже оплачен.
 
-    Возвращает "kassa" (подтвердила касса), "manual" (подтвердили руками)
-    или "need_method" (касса молчит — нужен способ оплаты от баристы).
+    Возвращает "kassa" (подтвердила касса), "manual" (подтвердили руками),
+    "already_paid" (оплата уже записана) или "need_method".
     """
+    if order.paid_at:
+        return "already_paid"
     payment = pending_kassa_payments(order).order_by("-created_at").first()
     if payment is None:
+        order.refresh_from_db(fields=["paid_at"])
+        if order.paid_at:
+            return "already_paid"
         raise PaymentError("Заказ не на кассе — сначала отправьте его на кассу")
     settle_kassa_payment(payment)
     order.refresh_from_db()
@@ -880,6 +960,8 @@ def confirm_kassa_paid(order: Order, method: str | None, user) -> str:
     if method not in (Payment.Method.CASH, Payment.Method.CARD):
         raise PaymentError("Укажите, чем заплатили: наличными или картой")
     with transaction.atomic():
+        if payment.order_id:
+            Order.objects.select_for_update().get(pk=payment.order_id)
         fresh = Payment.objects.select_for_update().filter(pk=payment.pk).first()
         if fresh is None or fresh.status != Payment.Status.PENDING:
             order.refresh_from_db()

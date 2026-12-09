@@ -32,6 +32,7 @@ export interface Site {
   /** Подключена касса: гость может выбрать «Оплатить на кассе». */
   evotor_lan?: boolean;
   evotor_lan_payment?: boolean;
+  evotor_cloud?: boolean;
   kassa_payment: boolean;
   /** Стойка: заказ гостя ждёт оплаты и не уходит на кухню без неё. */
   prepay_required: boolean;
@@ -242,6 +243,11 @@ export type OrderStatus =
 export type PayMethod = "cash" | "card";
 
 export interface Order {
+  fulfillment?: {
+    method: "delivery" | "pickup";
+    status: "pending" | "ready" | "in_transit" | "completed";
+    fee: string;
+  } | null;
   evotor_cloud?: boolean;
   evotor_refunded_amount?: string;
   payment_timing?: 'before' | 'after';
@@ -289,6 +295,9 @@ export interface Order {
   payable: string;
   /** Заказ лежит на кассе и ждёт оплаты — номер на кассе = id заказа. */
   kassa_waiting: boolean;
+  payment_pending?: boolean;
+  tablet_payment_state?: "idle" | "declined" | "reconcile" | "paid" | null;
+  payment_request?: { id: string; state: "waiting" | "stale" | "declined" | "reconcile" | "paid"; amount: string } | null;
   /** Как заплатили: касса / онлайн / отметка сотрудника; пусто — не оплачен. */
   pay_channel: "" | "manual" | "online" | "kassa";
   items: OrderItem[];
@@ -498,6 +507,8 @@ export interface ShiftMember {
   /** «08:00» — фактическое время, менеджер может поправить поверх типа. */
   starts_at: string | null;
   ends_at: string | null;
+  work_started_at?: string | null;
+  work_ended_at?: string | null;
   hours: string | null;
   is_senior: boolean;
   /** Делит выручку и получает бонус за КПД (оплата за результат). */

@@ -19,6 +19,11 @@ if DEBUG:
 EVOTOR_LAN_HOSTS = [h.strip().lower() for h in os.getenv("EVOTOR_LAN_HOSTS", "").split(",") if h.strip()]
 EVOTOR_LAN_PAYMENT_HOSTS = [h.strip().lower() for h in os.getenv("EVOTOR_LAN_PAYMENT_HOSTS", "").split(",") if h.strip()]
 EVOTOR_PROBE_ENABLED = False
+EVOTOR_CLOUD_EXCLUDED_HOSTS = [
+    host.strip().lower()
+    for host in os.getenv("EVOTOR_CLOUD_EXCLUDED_HOSTS", "").split(",")
+    if host.strip()
+]
 
 ADMIN_HOST = os.getenv("ADMIN_HOST", "hub.padacha.ru")
 
@@ -247,6 +252,7 @@ OPENROUTER_APP_NAME = os.getenv("OPENROUTER_APP_NAME", "humu")
 # отдельной установке — команда наполнения демо-данными стирает базу и
 # без этого флага работать отказывается.
 DEMO_STAND = os.getenv("DEMO_STAND", "") == "1"
+POS_PAYMENT_SIMULATOR = os.getenv("POS_PAYMENT_SIMULATOR", "") == "1"
 # Vision-модель для распознавания чеков (меняется без деплоя).
 OPENAI_RECEIPT_MODEL = os.getenv("OPENAI_RECEIPT_MODEL", "google/gemini-2.5-flash")
 OPENAI_RECEIPT_TIMEOUT = float(os.getenv("OPENAI_RECEIPT_TIMEOUT", "60"))

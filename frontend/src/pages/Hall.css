@@ -1,0 +1,252 @@
+.hall {
+  margin: 18px 0;
+  color: #f6f0e4;
+  background: #14110d;
+  padding: 18px;
+  border-radius: 18px;
+}
+.hall-line,
+.hall-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.hall-body {
+  margin-top: 16px;
+  align-items: flex-start;
+}
+.hall button,
+.hall input {
+  background: #30271e;
+  color: #f6f0e4;
+  border: 1px solid #63503c;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+.hall button:hover,
+.hall .chosen {
+  border-color: #ff7a18;
+  background: #522e19;
+}
+.hall .publish {
+  background: #ff7a18;
+  color: #14110d;
+  font-weight: 700;
+}
+.hall aside {
+  display: grid;
+  gap: 16px;
+  width: 255px;
+  padding: 16px;
+  background: #201a15;
+  border-radius: 14px;
+}
+.hall label {
+  flex: 1;
+  min-width: 0;
+  color: #c9baa8;
+  font-size: 14px;
+}
+.hall input {
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px;
+}
+.hall-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+.hall-floor {
+  position: relative;
+  min-width: 680px;
+  aspect-ratio: 1000/680;
+  background:
+    radial-gradient(#473a2e 1px, transparent 1px) 0 0/18px 18px,
+    #201a15;
+  border-radius: 16px;
+  container-type: inline-size;
+}
+.hall-floor:before {
+  content: "";
+  position: absolute;
+  inset: 4%;
+  border: 4px solid #73604d;
+  border-radius: 6px;
+  pointer-events: none;
+}
+.hall-table {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  user-select: none;
+  box-shadow:
+    0 -1.1cqw 0 -0.5cqw #78634c,
+    0 1.1cqw 0 -0.5cqw #78634c;
+}
+.hall-table strong {
+  font-size: 2.4cqw;
+  line-height: 1.15;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hall-table small,
+.hall-table b {
+  font-size: 1.55cqw;
+}
+.hall .available {
+  background: #233b29;
+}
+.hall .occupied {
+  background: #522e19;
+}
+.hall .ready {
+  background: #564421;
+}
+@media (max-width: 900px) {
+  .hall-body {
+    display: block;
+  }
+  .hall aside {
+    width: 100%;
+    margin-top: 14px;
+  }
+  .hall {
+    padding: 10px;
+  }
+}
+.hall .h1,
+.hall h2 {
+  color: #f6f0e4;
+}
+.hall button.hall-table {
+  padding: 3px;
+}
+.hall .hall-table:hover {
+  outline: 2px solid #ff7a18;
+}
+.hall .hall-table small {
+  white-space: nowrap;
+}
+.hall .palette {
+  margin-top: 14px;
+  gap: 7px;
+}
+.hall .palette button {
+  font-size: 14px;
+  padding: 7px 10px;
+}
+.manual-walls:before {
+  display: none;
+}
+.hall button.furnishing {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 0;
+  touch-action: none;
+  user-select: none;
+  border: 0;
+  border-radius: 4px;
+  font-size: 1.75cqw;
+  overflow: hidden;
+  cursor: grab;
+  color: #f6f0e4;
+}
+.hall .furnishing.focused,
+.hall .furnishing:hover {
+  outline: 2px solid #ff7a18;
+  outline-offset: 3px;
+  z-index: 2;
+}
+.hall button.furniture-wall {
+  background: #927f69;
+}
+.hall button.furniture-window {
+  background: #85babb;
+  border: 2px solid #496665;
+}
+.hall button.furniture-plant {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, #98ac61 0 11%, transparent 12%),
+    repeating-conic-gradient(#668351 0 22deg, #435c36 22deg 45deg);
+  border: 4px solid #39482c;
+}
+.hall button.furniture-column {
+  background: #746658;
+  border: 4px double #ad9981;
+  border-radius: 50%;
+}
+.hall button.furniture-bar {
+  background: repeating-linear-gradient(
+    90deg,
+    #553920 0 18px,
+    #60412a 18px 20px
+  );
+  border: 3px solid #99754c;
+  border-radius: 12px;
+}
+.hall button.furniture-sofa {
+  background: #4b625b;
+  border: 5px solid #34463f;
+  border-top: 10px solid #34463f;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 2px #69837a;
+}
+.hall button.furniture-label,
+.hall button.furniture-door {
+  background: transparent;
+}
+.hall button.furniture-door {
+  color: #ffcf85;
+  border-bottom: 3px solid #ffcf85;
+}
+.hall aside {
+  gap: 10px;
+}
+.hall button.resize-grip {
+  position: absolute;
+  z-index: 3;
+  transform: translate(-50%, -50%);
+  touch-action: none;
+  cursor: nwse-resize;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: #ff7a18;
+  color: #14110d;
+  border: 1px solid #14110d;
+  border-radius: 7px;
+}
+.hall summary {
+  cursor: pointer;
+}
+.hall-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  max-width: 100%;
+}
+.hall-table strong {
+  font-size: clamp(14px, 2.4cqw, 22px);
+}
+.hall-table small,
+.hall-table b {
+  font-size: clamp(10px, 1.55cqw, 14px);
+}
+.hall input[type="range"] {
+  accent-color: #ff7a18;
+  margin: 0;
+  padding: 0;
+}
+.hall-scroll {
+  max-height: 78vh;
+}

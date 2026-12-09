@@ -69,6 +69,72 @@ class ShiftTests(APITestCase):
             total=Decimal(total),
         )
 
+    def test_staff_close_one_work_shift_with_open_orders_and_colleague_stays_on_shift(self):
+        first, second = self.staff["waiter"], self.staff["bar"]
+        report = self.put_in_shift(first, second)
+        people = {row["user"]: row["id"] for row in report["members"]}
+        url = "/api/shifts/work/"
+        self.auth(first)
+        self.assertEqual(self.client.get(url).data["state"], "scheduled")
+        self.assertEqual(self.client.post(url, {
+            "action": "open", "member_id": people[second.id],
+        }).status_code, 409)
+        own = {"member_id": people[first.id]}
+        opened = self.client.post(url, {**own, "action": "open"})
+        self.assertEqual(opened.status_code, 200, opened.data)
+        self.assertEqual(self.client.post(url, {**own, "action": "open"}).data, opened.data)
+        self.auth(second)
+        self.assertEqual(self.client.post(url, {
+            "action": "open", "member_id": people[second.id],
+        }).data["state"], "open")
+        Order.objects.create(status=Order.Status.OPEN, waiter=second)
+        order = Order.objects.create(status=Order.Status.AWAITING, waiter=first, table="12")
+        self.auth(first)
+        closing = {**own, "action": "close"}
+        warning = self.client.post(url, closing)
+        self.assertEqual(warning.status_code, 409, warning.data)
+        state = warning.data["work_shift"]
+        self.assertEqual(state["open_orders"], [{"id": order.id, "table": "12", "number": order.id}])
+        more = Order.objects.create(status=Order.Status.OPEN, performer=first)
+        self.assertEqual(self.client.post(url, {
+            **closing, "order_snapshot": state["order_snapshot"],
+        }).status_code, 409)
+        snapshot = self.client.get(url).data["order_snapshot"]
+        closed = self.client.post(url, {**closing, "order_snapshot": snapshot})
+        self.assertEqual(closed.status_code, 200, closed.data)
+        self.assertEqual(closed.data["state"], "closed")
+        self.assertEqual(self.client.post(url, closing).data, closed.data)
+        order.refresh_from_db()
+        more.refresh_from_db()
+        self.assertEqual((order.status, more.status), (Order.Status.AWAITING, Order.Status.OPEN))
+        self.assertEqual(more.performer_id, first.id)
+        self.auth(second)
+        self.assertEqual(self.client.get(url).data["state"], "open")
+        last_close = self.client.post(url, {"action": "close", "member_id": people[second.id]})
+        self.assertEqual(last_close.status_code, 409)
+        self.assertEqual(last_close.data["work_shift"]["open_order_count"], 3)
+        performers = {row["id"]: row["in_shift"] for row in self.client.get("/api/shifts/performers/").data}
+        self.assertFalse(performers[first.id])
+        self.assertTrue(performers[second.id])
+        self.auth(self.manager)
+        self.assertEqual(self.client.post("/api/shifts/remove_member/", {"user": first.id}).status_code, 409)
+
+    def test_work_shift_survives_midnight_and_permissions_are_personal(self):
+        employee = self.staff["waiter"]
+        previous = timezone.now() - timedelta(days=1)
+        _, overnight = add_member(employee, timezone.localdate(previous))
+        overnight.work_started_at = previous
+        overnight.save(update_fields=["work_started_at"])
+        _, current = add_member(employee, timezone.localdate())
+        url = "/api/shifts/work/"
+        self.auth(self.client_user)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        self.auth(employee)
+        self.assertEqual(self.client.get(url).data["member_id"], overnight.id)
+        self.assertEqual(self.client.post(url, {"action": "open", "member_id": current.id}).status_code, 409)
+        self.assertEqual(self.client.post(url, {"action": "close", "member_id": overnight.id}).data["state"], "closed")
+        self.assertEqual(self.client.get(url).data["member_id"], current.id)
+
     # ——— состав смены ———
 
     def test_manager_puts_staff_in_shift(self):

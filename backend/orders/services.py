@@ -72,16 +72,22 @@ def _resolve_modifiers(variant: ProductVariant, ids) -> list[Modifier]:
     return chosen
 
 
-def _add_items(order: Order, items: list[dict]) -> None:
+def resolve_order_line(line: dict) -> tuple[ProductVariant, int, list[Modifier]]:
+    """Проверить позицию и получить её актуальные цены."""
+    variant = _resolve_variant(line)
+    if variant.is_stopped:
+        raise OrderError(f"«{variant.full_name}» временно недоступно (на стопе)")
+    quantity = int(line.get("quantity", 1))
+    if quantity < 1:
+        raise OrderError("Количество должно быть положительным")
+    modifiers = _resolve_modifiers(variant, line.get("modifiers") or [])
+    return variant, quantity, modifiers
+
+
+def add_order_items(order: Order, items: list[dict]) -> None:
     """Добавить позиции к заказу, беря цены с сервера."""
     for line in items:
-        variant = _resolve_variant(line)
-        if variant.is_stopped:
-            raise OrderError(f"«{variant.full_name}» временно недоступно (на стопе)")
-        quantity = int(line.get("quantity", 1))
-        if quantity < 1:
-            raise OrderError("Количество должно быть положительным")
-        modifiers = _resolve_modifiers(variant, line.get("modifiers") or [])
+        variant, quantity, modifiers = resolve_order_line(line)
         guest = line.get("guest")
         item = OrderItem.objects.create(
             order=order,
@@ -130,27 +136,32 @@ def create_order(
     а гостю нечего ждать.
     """
     from core.models import SiteSettings
+    from payments.evotor_cloud_orders import reserve
 
     from payments.providers import kassa_only
 
     if not items:
         raise OrderError("Пустой заказ")
-    counter = SiteSettings.load().service_mode == SiteSettings.ServiceMode.COUNTER
+    site = SiteSettings.load()
+    counter = site.service_mode == SiteSettings.ServiceMode.COUNTER
+    uses_kassa = counter and kassa_only()
     # Стойка с кассой: заказ, принятый на словах, оплачивается так же, как
     # с сайта, — на кассе. До оплаты он ждёт и номера выдачи не получает
     # (см. start_order), а на кассу его отправляет вьюха после записи.
-    waits_kassa = counter and kassa_only()
+    waits_kassa = uses_kassa and site.prepay_required
     order = Order.objects.create(
         waiter=waiter,
         performer=performer,
         table="" if counter else table,
         comment=comment,
         status=Order.Status.UNPAID if waits_kassa else Order.Status.OPEN,
+        payment_timing=("before" if waits_kassa else "after") if uses_kassa else "",
         daily_number=next_daily_number() if counter and not waits_kassa else None,
     )
-    _add_items(order, items)
+    add_order_items(order, items)
     order.recalc_total()
     order.save(update_fields=["total"])
+    reserve(order, site)
     return order
 
 
@@ -159,7 +170,7 @@ def append_items(*, order: Order, items: list[dict]) -> Order:
     """Дописать позиции в уже открытый заказ (официант досчитывает по ходу)."""
     if not items:
         raise OrderError("Пустой список позиций")
-    _add_items(order, items)
+    add_order_items(order, items)
     # order пришёл из get_object() с prefetch — сбрасываем кэш items,
     # иначе recalc_total() просуммирует старый список без новых позиций
     order._prefetched_objects_cache = {}
@@ -199,7 +210,7 @@ def prepay_required() -> bool:
     site = SiteSettings.load()
     if site.service_mode != SiteSettings.ServiceMode.COUNTER or not site.prepay_required:
         return False
-    return (site.online_payment_on and online_payment_available()) or kassa_available()
+    return site.kassa == SiteSettings.Kassa.EVOTOR or (site.online_payment_on and online_payment_available()) or kassa_available()
 
 
 @transaction.atomic
@@ -237,6 +248,7 @@ def create_request(
     дороге.
     """
     from core.models import SiteSettings
+    from payments.evotor_cloud_orders import reserve
 
     if not items:
         raise OrderError("Пустой заказ")
@@ -261,6 +273,7 @@ def create_request(
         status = Order.Status.REQUESTED
     order = Order.objects.create(
         status=status,
+        payment_timing=("before" if waits_payment else "after") if counter else "",
         client=client,
         customer_name=customer_name,
         table="" if counter else table,
@@ -268,7 +281,8 @@ def create_request(
         public_token=uuid.uuid4(),
         daily_number=None if waits_payment else next_daily_number(),
     )
-    _add_items(order, items)
+    add_order_items(order, items)
     order.recalc_total()
     order.save(update_fields=["total"])
+    reserve(order, site)
     return order

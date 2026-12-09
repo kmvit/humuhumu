@@ -1,3 +1,4 @@
+import { CourierActions } from "../board/LiveDelivery";
 import { useCloudOrders, EvotorCloudOrder, EvotorRefunds } from "./EvotorCloud";
 import RemoveOrderItem from "./RemoveOrderItem";
 import { EvotorLanSettings, EvotorLanOrder, useEvotorPayments } from "./EvotorLan";
@@ -13,6 +14,7 @@ import { fmtDuration, minutesBetween } from "../../time";
 import { useFeature, useSite } from "../../site";
 import BonusPanel from "../waiter/BonusPanel";
 import KassaPaid from "./KassaPaid";
+import TabletPaymentStatus from "./TabletPaymentStatus";
 
 function money(v: string | number | null | undefined): string {
   return Number(v ?? 0).toLocaleString("ru", { maximumFractionDigits: 2 });
@@ -59,16 +61,17 @@ export default function Counter() {
     site?.prepay_required === true && (site?.online_payment === true || kassa);
   // С кассой «Ждут оплаты» нужна всегда: туда же встаёт и заказ, который
   // бариста принял на словах, — он тоже оплачивается на кассе.
-  const cloudOrders = useCloudOrders(true, () => reload());
-  const cloudEnabled = cloudOrders.connected === true;
-  const waiting = prepay || kassa || cloudEnabled;
-  const { orders, setOrders, highlight, reload } = useLiveOrders(
-    waiting ? "/orders/?status=open&with_unpaid=1" : "/orders/?status=open",
+  const cloudSelected = site?.evotor_cloud === true;
+  const { orders, setOrders, highlight, reload, connected } = useLiveOrders(
+    "/orders/?status=open&with_unpaid=1",
     // Сигнал — на оплаченный заказ, а не на оформленный: у окна один
     // человек, и звать его к кофемашине надо, когда пришли деньги.
     { alertWhen: useCallback((o: Order) => o.status !== "unpaid", []) }
   );
-  const evotorPaymentMessage = useEvotorPayments(!cloudEnabled && site?.evotor_lan_payment === true, reload);
+  const hasCloudOrders = orders.some(o => o.evotor_cloud);
+  const cloudOrders = useCloudOrders(cloudSelected || hasCloudOrders, reload);
+  const waiting = prepay || kassa || cloudSelected || hasCloudOrders;
+  const evotorPaymentMessage = useEvotorPayments(!cloudSelected && site?.evotor_lan_payment === true, reload);
   const [busy, setBusy] = useState<number | null>(null);
   const [payFor, setPayFor] = useState<number | null>(null);
   const [cashFor, setCashFor] = useState<number | null>(null);
@@ -179,14 +182,18 @@ export default function Counter() {
 
   /** «Выдал» = закрыть заказ и зафиксировать оплату. */
   async function handOut(order: Order, method: PayMethod) {
+    if (!connected) return;
     setBusy(order.id);
     try {
-      await post(`/orders/${order.id}/close/`, { pay_method: method });
+      await post(`/orders/${order.id}/close/`, {
+        pay_method: method, expected_payable: order.payable, require_ready: true,
+      });
       setOrders((os) => os.filter((o) => o.id !== order.id));
       setPayFor(null);
       toast(`Заказ №${order.daily_number ?? order.id} выдан · ${money(order.total)} ₽`);
     } catch (e) {
-      toast(e instanceof ApiError ? e.message : "Не удалось закрыть заказ");
+      await reload();
+      toast(e instanceof ApiError ? e.message : "Ответ о выдаче потерян. Сверьте заказ в истории.");
     } finally {
       setBusy(null);
     }
@@ -194,13 +201,18 @@ export default function Counter() {
 
   /** Гость заплатил на кассе: деньги в реестр, заказ — в работу. */
   async function takeCash(order: Order, method: PayMethod) {
+    if (!connected || order.payment_pending) return;
     setBusy(order.id);
     try {
-      apply(await post<Order>(`/orders/${order.id}/prepaid/`, { pay_method: method }));
+      apply(await post<Order>(`/orders/${order.id}/prepaid/`, {
+        pay_method: method, expected_payable: order.payable,
+      }));
       setCashFor(null);
       toast(`Оплачен · ${money(order.total)} ₽ — заказ пошёл в работу`);
     } catch (e) {
-      toast(e instanceof ApiError ? e.message : "Не удалось принять оплату");
+      setCashFor(null);
+      await reload();
+      toast(e instanceof ApiError ? e.message : "Ответ потерян. Сверьте заказ перед повторным расчётом.");
     } finally {
       setBusy(null);
     }
@@ -208,11 +220,13 @@ export default function Counter() {
 
   /** Положить заказ на кассу: гость подошёл к окну, а сам кнопку не нажал. */
   async function sendToKassa(order: Order) {
+    if (!connected || order.payment_pending) return;
     setBusy(order.id);
     try {
       apply(await post<Order>(`/orders/${order.id}/pay_terminal/`, {}));
-      toast(`Заказ на кассе под номером ${order.id}`);
+      toast(`Заказ №${order.id} ожидает оплаты на кассе`);
     } catch (e) {
+      await reload();
       toast(e instanceof ApiError ? e.message : "Не удалось отправить на кассу");
     } finally {
       setBusy(null);
@@ -309,13 +323,13 @@ export default function Counter() {
 
   return (
     <>
-      {!cloudEnabled && site?.evotor_lan && <EvotorLanSettings />}
+      {!cloudSelected && site?.evotor_lan && <EvotorLanSettings />}
       {site?.evotor_lan_payment && evotorPaymentMessage && <p className="muted sm" role="status">{evotorPaymentMessage}</p>}
       {payingId != null && (
         <PayAtKassa
           order={payingOrder}
           paidFallback={
-            payingOrder?.kassa_waiting ? <KassaPaid order={payingOrder} onDone={reload} /> : null
+            payingOrder?.kassa_waiting ? <KassaPaid order={payingOrder} onDone={reload} disabled={!connected} /> : null
           }
           bonus={
             bonusOn && payingOrder ? (
@@ -358,6 +372,9 @@ export default function Counter() {
         Гость заказывает по QR или на словах — соберите и выдайте по номеру
       </p>
 
+      {!connected && orders.length > 0 && (
+        <p className="muted sm" role="status">Нет связи. Расчёт станет доступен после обновления заказов.</p>
+      )}
       {showClosed ? (
         <div className="stack loose mt-4">
           {closed.length === 0 ? (
@@ -404,7 +421,9 @@ export default function Counter() {
                 )}
 
                 {!o.refunded_at && o.refund_state !== "pending" &&
-                  (refundFor === o.id ? (
+                  (o.evotor_refunded_amount !== undefined ? (
+                    <p className="muted sm mt-2">Оформите возврат на Эвоторе. После подтверждения сумма появится в заказе.</p>
+                  ) : refundFor === o.id ? (
                     <div className="rule-top mt-3 pt-3">
                       <label className="inline tight">
                         <input
@@ -456,12 +475,12 @@ export default function Counter() {
               </div>
               {/* Терминал aQsi теряет связь с облаком — заказ на кассу не
                   приходит. Кнопка под рукой, пока на кассе что-то ждёт. */}
-              {col.key === "unpaid" && byStage.unpaid.some((o) => o.kassa_waiting) && (
+              {kassa && !cloudSelected && col.key === "unpaid" && byStage.unpaid.some((o) => o.kassa_waiting) && (
                 <div style={{ marginBottom: 8 }}>
                   <KassaResync />
                 </div>
               )}
-              {cloudEnabled && col.key === "unpaid" && <EvotorRefunds status={cloudOrders} />}
+              {(cloudSelected || hasCloudOrders) && col.key === "unpaid" && <EvotorRefunds status={cloudOrders} />}
               <div className="stack loose">
                 {byStage[col.key].map((o) => (
                   <div className={"card" + (highlight.has(o.id) ? " new-order" : "")} key={o.id}>
@@ -492,6 +511,9 @@ export default function Counter() {
                       {fmtDuration(minutesBetween(o.created_at))}
                       {o.customer_name ? ` · ${o.customer_name}` : ""}
                     </div>
+                    {o.fulfillment?.method === "delivery" && (
+                      <CourierActions order={o} onUpdate={reload} />
+                    )}
                     {o.comment && (
                       <div className="order-note static mt-2">
                         <Icon name="edit" size={13} /> {o.comment}
@@ -555,23 +577,35 @@ export default function Counter() {
                     {col.key === "ready" && o.performer_name && (
                       <p className="muted sm m-0">Выполнил: {o.performer_name}</p>
                     )}
-                    {(!o.evotor_cloud || o.payment_timing === 'before' || col.key === 'ready') && (cloudEnabled || site?.evotor_lan) && !o.paid_at && (o.status === "open" || o.status === "unpaid") && (cloudEnabled ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} /> : <EvotorLanOrder orderId={o.id} />)}
-                    {col.key === "unpaid" && o.evotor_cloud && <p className="muted sm mt-2">После оплаты на кассе заказ появится в «Новых». Пока подтверждение не пришло, повторно оплачивать не нужно.</p>}
-                    {col.key === "unpaid" && !o.evotor_cloud &&
-                      (cashFor === o.id ? (
+                    {!o.fulfillment && (!o.evotor_cloud || o.payment_timing === 'before' || col.key === 'ready') &&
+                      !o.paid_at && !o.payment_pending && (o.status === "open" || o.status === "unpaid") &&
+                      (o.evotor_cloud || cloudSelected
+                        ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} />
+                        : site?.evotor_lan && <EvotorLanOrder orderId={o.id} />)}
+                    {col.key === "unpaid" && !o.fulfillment && o.evotor_cloud && <p className="muted sm mt-2">После оплаты на кассе заказ появится в «Новых». Пока подтверждение не пришло, повторно оплачивать не нужно.</p>}
+                    {col.key === "unpaid" && o.fulfillment && <p className="muted sm mt-2">Ждём онлайн-оплату гостя.</p>}
+                    {o.tablet_payment_state && (o.tablet_payment_state !== "idle" || col.key === "ready") && (
+                      <TabletPaymentStatus state={o.tablet_payment_state} />
+                    )}
+                    {!o.tablet_payment_state && !o.paid_at && o.payment_pending && !o.kassa_waiting && (
+                      <p className="muted sm mt-2">Расчёт уже начат. Ждём подтверждения.</p>
+                    )}
+                    {col.key === "unpaid" && !o.fulfillment && !o.evotor_cloud &&
+                      (!o.payment_pending || o.kassa_waiting) &&
+                      (cashFor === o.id && !o.payment_pending ? (
                         // Друг под другом: колонка доски узкая, и две
                         // кнопки в ряд вылезали за край карточки.
                         <div className="stack tight mt-2">
                           <button
                             className="btn sm block"
-                            disabled={busy === o.id}
+                            disabled={!connected || busy === o.id}
                             onClick={() => takeCash(o, "cash")}
                           >
                             <Icon name="cash" size={16} /> Наличными
                           </button>
                           <button
                             className="btn sm block"
-                            disabled={busy === o.id}
+                            disabled={!connected || busy === o.id}
                             onClick={() => takeCash(o, "card")}
                           >
                             <Icon name="card" size={16} /> Картой
@@ -611,6 +645,7 @@ export default function Counter() {
                             <KassaPaid
                               order={o}
                               onDone={reload}
+                              disabled={!connected}
                               beside={
                                 <button
                                   className="btn sm danger block"
@@ -625,15 +660,14 @@ export default function Counter() {
                       ) : kassa ? (
                         <>
                           <p className="muted sm m-0">
-                            Гость платит на телефоне или на кассе. Подошёл к окну — отправьте
-                            заказ на кассу.
+                            Если гость платит на кассе, нажмите «Оплатить».
                           </p>
                           <button
                             className="btn sm block mt-2"
-                            disabled={busy === o.id}
+                            disabled={!connected || busy === o.id}
                             onClick={() => sendToKassa(o)}
                           >
-                            <Icon name="cash" size={16} /> На кассу
+                            <Icon name="cash" size={16} /> Оплатить
                           </button>
                         </>
                       ) : (
@@ -665,7 +699,7 @@ export default function Counter() {
                         <Icon name="check" size={16} /> {stations ? "Напитки готовы" : "Готов"}
                       </button>
                     )}
-                    {col.key === "ready" && o.paid_at && (
+                    {col.key === "ready" && o.paid_at && o.fulfillment?.method !== "delivery" && (
                       <button
                         className="btn sm block mt-2"
                         disabled={busy === o.id}
@@ -677,22 +711,23 @@ export default function Counter() {
                     {/* Касса: неоплаченный готовый заказ (заведён до подключения
                         кассы) оплачивается на ней же — ручных «наличными /
                         картой» при кассе нет. */}
-                    {col.key === "ready" && !o.paid_at && !o.evotor_cloud && kassa &&
+                    {col.key === "ready" && !o.paid_at && !o.evotor_cloud && (kassa || o.kassa_waiting) &&
+                      (!o.payment_pending || o.kassa_waiting) &&
                       (o.kassa_waiting ? (
                         <div className="mt-2">
                           <span className="badge pending"><Icon name="cash" size={13} /> На кассе · №{o.id}</span>
-                          <KassaPaid order={o} onDone={() => reload()} />
+                          <KassaPaid order={o} onDone={reload} disabled={!connected} />
                         </div>
                       ) : (
                         <button
                           className="btn sm block mt-2"
-                          disabled={busy === o.id}
+                          disabled={!connected || busy === o.id}
                           onClick={() => sendToKassa(o)}
                         >
-                          <Icon name="cash" size={16} /> На кассу
+                          <Icon name="cash" size={16} /> Оплатить
                         </button>
                       ))}
-                    {col.key === "ready" && !o.paid_at && !o.evotor_cloud && !kassa &&
+                    {col.key === "ready" && !o.paid_at && !o.evotor_cloud && !cloudSelected && !kassa && !o.payment_pending && !o.tablet_payment_state &&
                       (payFor === o.id ? (
                         <div className="stack tight mt-2">
                           <button

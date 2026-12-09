@@ -4,7 +4,7 @@ import type { Category, Order, Product, ProductVariant } from "../../types";
 import OptionsSheet from "../../components/OptionsSheet";
 import {
   addLine, cartCount, lineCaption, linePrice, lineKey,
-  needsPicking, removeLine, toPayload, variantCount, type Cart,
+  needsPicking, removeLine, toPayload, variantCount, type Basket,
 } from "../../cart";
 import Icon, { categoryIcon, type IconName } from "../../components/Icon";
 import MenuHeader from "../../components/MenuHeader";
@@ -14,6 +14,7 @@ import { initTable } from "../../table";
 import { useOrderingPause, useSite, useFeature } from "../../site";
 import { useTrackedOrder } from "../../orderTrack";
 import OrderStatus from "./OrderStatus";
+import type { ExternalMenuControls } from "./ExternalMenu";
 
 const COACH_KEY = "humu_reels_coached";
 const DEVICE_KEY = "humu_device";
@@ -31,12 +32,13 @@ function initDevice(): string {
 
 // Экспериментальное меню в стиле Reels: категории листаем влево-вправо,
 // позиции внутри категории — вверх-вниз. Только изображения, минимум текста.
-export default function MenuReels() {
+export default function MenuReels({ basket, outside }: { basket: Basket; outside?: ExternalMenuControls }) {
+  const external = !!outside;
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   // Ключ строки — вариант ВМЕСТЕ с опциями (см. cart.ts)
-  const [cart, setCart] = useState<Cart>({});
+  const [cart, setCart] = basket;
   // выбранный объём в карточке: id товара → id варианта
   const [picked, setPicked] = useState<Record<number, number>>({});
   // блюдо, для которого открыт лист выбора
@@ -47,7 +49,7 @@ export default function MenuReels() {
   const [submitting, setSubmitting] = useState(false);
   const notify = useToast();
   const [activeIdx, setActiveIdx] = useState(0);
-  const [table] = useState<string | null>(initTable);
+  const [table] = useState<string | null>(() => external ? null : initTable());
   const [coach, setCoach] = useState<boolean>(() => !localStorage.getItem(COACH_KEY));
   const [likes, setLikes] = useState<Record<number, number>>({}); // pid -> счётчик
   const [liked, setLiked] = useState<Set<number>>(
@@ -65,7 +67,7 @@ export default function MenuReels() {
 
   // Свой заказ гостя. В ленте это главный экран после отправки: гость
   // смотрит статус, а на стойке ещё и забирает по номеру.
-  const { token, order: myOrder, track, forget, reload: reloadOrder } = useTrackedOrder();
+  const { token, order: myOrder, track, forget, reload: reloadOrder } = useTrackedOrder(!external);
   const [statusOpen, setStatusOpen] = useState(false);
 
   const trackRef = useRef<HTMLDivElement>(null);
@@ -77,6 +79,7 @@ export default function MenuReels() {
   }
 
   useEffect(() => {
+    if (external) return;
     Promise.all([
       get<Category[]>("/categories/").then(setCategories),
       get<Product[]>("/products/").then((ps) => {
@@ -86,7 +89,10 @@ export default function MenuReels() {
     ])
       .catch(() => {})
       .finally(() => setLoading(false));
-  }, []);
+  }, [external]);
+
+  const menuCategories = outside?.categories ?? categories;
+  const menuProducts = outside?.products ?? products;
 
   async function toggleLike(pid: number) {
     const isLiked = liked.has(pid);
@@ -97,7 +103,7 @@ export default function MenuReels() {
       localStorage.setItem(LIKES_KEY, JSON.stringify([...n]));
       return n;
     });
-    setLikes((m) => ({ ...m, [pid]: Math.max(0, (m[pid] || 0) + (isLiked ? -1 : 1)) }));
+    setLikes((m) => ({ ...m, [pid]: Math.max(0, (m[pid] ?? menuProducts.find((product) => product.id === pid)?.likes ?? 0) + (isLiked ? -1 : 1)) }));
     try {
       const res = await post<{ id: number; likes: number }>(
         `/products/${pid}/${isLiked ? "unlike" : "like"}/`,
@@ -113,16 +119,16 @@ export default function MenuReels() {
   // Состав «Хитов» берём из серверных лайков и держим стабильным на сессию,
   // чтобы страница не перетасовывалась под пальцем при каждом лайке.
   const pages = useMemo(() => {
-    const catPages = [...categories]
+    const catPages = [...menuCategories]
       .sort((a, b) => a.sort_order - b.sort_order)
       .map((c) => ({
         key: `c${c.id}`,
         label: c.name,
         icon: categoryIcon(c.name),
-        items: products.filter((p) => p.category === c.id && p.is_available),
+        items: menuProducts.filter((p) => p.category === c.id && p.is_available),
       }))
       .filter((s) => s.items.length > 0);
-    const top = products
+    const top = menuProducts
       .filter((p) => p.is_available && (p.likes ?? 0) > 0)
       // при равных лайках вперёд идёт то, что добавили позже: у новинки лайков
       // ещё мало, и без этого она вечно оказывалась бы в хвосте хитов.
@@ -135,7 +141,7 @@ export default function MenuReels() {
     // «Хиты» последними: гость открывает ленту на меню, а не на витрине
     // лайков — и не пролистывает её каждый раз, чтобы дойти до еды
     return [...catPages, ...topPage];
-  }, [categories, products]);
+  }, [menuCategories, menuProducts]);
 
   // Категория, на которой гость сейчас. Индекс подрезаем: состав страниц
   // может измениться (пришли лайки — появились «Хиты»), а activeIdx остаться
@@ -150,10 +156,10 @@ export default function MenuReels() {
   /** Корзина держится на вариантах: продаётся объём, а не карточка. */
   const byVariant = useMemo(() => {
     const map = new Map<number, { product: Product; variant: ProductVariant }>();
-    for (const product of products)
+    for (const product of menuProducts)
       for (const variant of product.variants) map.set(variant.id, { product, variant });
     return map;
-  }, [products]);
+  }, [menuProducts]);
 
   const priceOf = (vid: number, modifiers: number[] = []) => {
     const found = byVariant.get(vid);
@@ -226,11 +232,11 @@ export default function MenuReels() {
     }
   }
 
-  if (loading) {
+  if (outside?.loading ?? loading) {
     return (
       <div className="reels">
         <div className="reels-top">
-          <MenuHeader mode="photos" overlay table={table} />
+          <MenuHeader mode="photos" external={external} overlay table={table} />
         </div>
         <div className="reels-loading">Загрузка меню…</div>
       </div>
@@ -241,7 +247,7 @@ export default function MenuReels() {
     return (
       <div className="reels">
         <div className="reels-top">
-          <MenuHeader mode="photos" overlay table={table} />
+          <MenuHeader mode="photos" external={external} overlay table={table} />
         </div>
         <div className="reels-loading">
           Нет доступных позиций
@@ -260,7 +266,7 @@ export default function MenuReels() {
     >
       {/* верхняя лента категорий */}
       <div className="reels-top">
-        <MenuHeader mode="photos" overlay table={table} />
+        <MenuHeader mode="photos" external={external} overlay table={table} />
         {/* полоски-сегменты как в Stories: видно и текущую категорию, и сколько
             их всего. Тап по сегменту — переход к его категории */}
         <div className="reels-nav">
@@ -416,7 +422,7 @@ export default function MenuReels() {
 
       {/* корзина */}
       {count > 0 && !cartOpen && (
-        <button className="reels-cartbar" onClick={() => setCartOpen(true)}>
+        <button className="reels-cartbar" onClick={outside?.openCart ?? (() => setCartOpen(true))}>
           <span className="reels-cartbar-l">
             <Icon name="coffee" size={18} /> {count} поз.
           </span>
@@ -424,7 +430,7 @@ export default function MenuReels() {
         </button>
       )}
 
-      {cartOpen && (
+      {!external && cartOpen && (
         <Modal
           variant="sheet"
           onClose={() => setCartOpen(false)}
@@ -513,7 +519,7 @@ export default function MenuReels() {
       )}
 
       {/* одноразовая подсказка по жестам — закрывается тапом, кнопкой или первым свайпом */}
-      {coach && !loading && (
+      {coach && !(outside?.loading ?? loading) && (
         <div className="reels-coach" onClick={dismissCoach}>
           <div className="reels-coach-card" onClick={(e) => e.stopPropagation()}>
             <div className="reels-gesture">

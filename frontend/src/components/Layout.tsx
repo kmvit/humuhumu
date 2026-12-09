@@ -38,6 +38,7 @@ const NAV: Record<string, { to: string; label: string; icon: IconName }[]> = {
     { to: "/shifts", label: "Смены", icon: "user" },
     { to: "/finance", label: "Финансы", icon: "wallet" },
     { to: "/bonuses", label: "Бонусы", icon: "gift" },
+    { to: "/hall", label: "Схема зала", icon: "sliders" },
     { to: "/settings", label: "Настройки", icon: "sliders" },
   ],
   guest: [
@@ -52,10 +53,10 @@ const NAV: Record<string, { to: string; label: string; icon: IconName }[]> = {
 // На широком экране они живут в левой колонке, сгруппированные блоками;
 // на телефоне и планшете — прежняя строка в шапке.
 const SIDE_GROUPS: { title: string; paths: string[] }[] = [
-  { title: "Работа", paths: ["/admin", "/orders"] },
+  { title: "Работа", paths: ["/admin", "/orders", "/delivery-shift"] },
   { title: "Меню и склад", paths: ["/catalog", "/warehouse"] },
   { title: "Команда и деньги", paths: ["/shifts", "/finance", "/bonuses"] },
-  { title: "Заведение", paths: ["/settings"] },
+  { title: "Заведение", paths: ["/hall", "/settings"] },
 ];
 
 // Какая фича тарифа открывает раздел. Раздел без записи доступен всем.
@@ -85,10 +86,14 @@ export default function Layout() {
   const staff = !!user && STAFF_ROLES.includes(user.role);
   const counter = site?.service_mode === "counter";
   const feats = site?.features;
-  const links = (NAV[user?.role ?? "guest"] ?? [])
+  const nav = NAV[user?.role ?? "guest"] ?? [];
+  const canSeeDelivery = user?.role === "admin" || user?.role === "waiter";
+  const links = [...nav, ...(canSeeDelivery
+    ? [{ to: "/delivery-shift", label: "Доставка", icon: "truck" as const }] : [])]
     // разделы, которых нет в тарифе, из шапки убираем (пока /api/site/
     // не загрузился — показываем всё, чтобы навигация не мигала)
     .filter((l) => {
+      if (l.to === "/hall") return site?.service_mode === "hall";
       const need = FEATURE_BY_PATH[l.to];
       return !need || !feats || feats.includes(need);
     })

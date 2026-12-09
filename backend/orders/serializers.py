@@ -40,9 +40,11 @@ class OrderItemSerializer(serializers.ModelSerializer):
 
 
 class OrderSerializer(serializers.ModelSerializer):
+    payment_timing = serializers.CharField(read_only=True)
     """Чтение заказа со списком позиций."""
 
     items = OrderItemSerializer(many=True, read_only=True)
+    fulfillment = serializers.SerializerMethodField()
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     performer_name = serializers.SerializerMethodField()
     # Гость бонусной программы на заказе: сотрудник видит, что номер уже
@@ -60,6 +62,9 @@ class OrderSerializer(serializers.ModelSerializer):
     # Заказ лежит на кассе и ждёт оплаты: гостю — «назовите номер на
     # кассе», баристе — не принимать деньги мимо кассы второй раз.
     kassa_waiting = serializers.SerializerMethodField()
+    payment_pending = serializers.SerializerMethodField()
+    tablet_payment_state = serializers.SerializerMethodField()
+    payment_request = serializers.SerializerMethodField()
     # Каким путём заплатили: касса / онлайн / отметка сотрудника. Сводке
     # владельца мало «картой»: карта онлайн и карта на кассе — разные
     # деньги, их сверяют с разными выписками.
@@ -69,6 +74,16 @@ class OrderSerializer(serializers.ModelSerializer):
     # или он завершён (тогда status уже «refunded»).
     refund_state = serializers.SerializerMethodField()
     refund_error = serializers.SerializerMethodField()
+
+    def get_fulfillment(self, obj):
+        fulfillment = getattr(obj, "fulfillment", None)
+        if not fulfillment or not fulfillment.checkout_id:
+            return None
+        return {
+            "method": fulfillment.method,
+            "status": fulfillment.status,
+            "fee": f"{fulfillment.delivery_fee:.2f}",
+        }
 
     def _kassa_refund(self, obj):
         # Только у оплаченного и ещё не возвращённого — у остальных
@@ -130,6 +145,29 @@ class OrderSerializer(serializers.ModelSerializer):
 
         return pending_kassa_payments(obj).exists()
 
+    def get_payment_pending(self, obj) -> bool:
+        annotated = getattr(obj, "payment_pending_ann", None)
+        if annotated is not None:
+            return bool(annotated)
+        from payments.services import pending_order_payments
+
+        return not obj.paid_at and pending_order_payments(obj).exists()
+
+    def get_tablet_payment_state(self, obj):
+        from payments.tablet_simulator import attempt_state, enabled, latest_attempt
+
+        if enabled(self.context.get("request")):
+            return attempt_state(latest_attempt(obj))
+        return None
+
+    def get_payment_request(self, obj):
+        from payments.tablet_simulator import enabled
+        from orders.payment_requests import describe
+
+        if enabled(self.context.get("request")):
+            return describe(getattr(obj, "payment_request", None), obj)
+        return None
+
     class Meta:
         model = Order
         fields = (
@@ -149,9 +187,11 @@ class OrderSerializer(serializers.ModelSerializer):
             "pay_method",
             "pay_method_display",
             "fiscal_receipt",
+            "fulfillment",
             # Оплачен вперёд: бариста должен видеть на карточке, что
             # деньги уже получены, и не спрашивать их при выдаче.
             "paid_at",
+            "payment_timing",
             "refunded_at",
             "food_status",
             "drinks_status",
@@ -165,6 +205,9 @@ class OrderSerializer(serializers.ModelSerializer):
             "bonus_guest",
             "payable",
             "kassa_waiting",
+            "payment_pending",
+            "tablet_payment_state",
+            "payment_request",
             "pay_channel",
             "refund_state",
             "refund_error",
@@ -221,6 +264,7 @@ class OrderItemCreateSerializer(serializers.Serializer):
 class OrderCreateSerializer(serializers.Serializer):
     """Создание заказа официантом."""
 
+    tablet_request_id = serializers.UUIDField(required=False)
     table = serializers.CharField(max_length=32, required=False, allow_blank=True)
     comment = serializers.CharField(max_length=300, required=False, allow_blank=True)
     # Кто выполняет. Не обязателен намеренно: в час пик выбирать некогда,

@@ -38,7 +38,10 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
     # публичной ручки.
     evotor_lan_payment = serializers.SerializerMethodField()
     evotor_lan = serializers.SerializerMethodField()
+    evotor_cloud = serializers.SerializerMethodField()
     kassa_payment = serializers.SerializerMethodField()
+    counter_register_required = serializers.SerializerMethodField()
+    tablet_payment_simulator = serializers.SerializerMethodField()
     accent_color = serializers.RegexField(
         regex=r"^#[0-9a-fA-F]{6}$",
         allow_blank=True,
@@ -101,10 +104,23 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         return bool(request and request.get_host().split(":")[0].lower() in settings.EVOTOR_LAN_HOSTS)
 
+    def get_evotor_cloud(self, obj) -> bool:
+        return obj.kassa == SiteSettings.Kassa.EVOTOR
+
     def get_kassa_payment(self, obj) -> bool:
         from payments.providers import kassa_available
 
         return kassa_available()
+
+    def get_counter_register_required(self, obj) -> bool:
+        from payments.providers import kassa_only
+
+        return kassa_only() or self.get_evotor_lan_payment(obj)
+
+    def get_tablet_payment_simulator(self, obj) -> bool:
+        from payments.tablet_simulator import enabled
+
+        return enabled(self.context.get("request"), obj)
 
     class Meta:
         model = SiteSettings
@@ -148,8 +164,11 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
             "online_payment",
             "online_payment_on",
             "kassa_payment",
+            "counter_register_required",
+            "tablet_payment_simulator",
             "evotor_lan",
             "evotor_lan_payment",
+            "evotor_cloud",
             # Ждёт ли заказ гостя оплаты, прежде чем уйти на кухню.
             # Гостю это видно и так по статусу его заказа, а владельцу
             # нужен выключатель в панели.
