@@ -40,6 +40,7 @@ export default function KassaPaid({
       );
       notify(
         res.confirmed === "already_paid" ? "Оплата уже подтверждена" :
+          order.table ? (res.confirmed === "kassa" ? "Касса подтвердила оплату" : "Оплата отмечена по чеку") :
           res.confirmed === "kassa" ? "Касса подтвердила оплату — заказ в работе" :
             "Оплата отмечена вручную — заказ в работе",
         "ok"

@@ -52,6 +52,7 @@ class Order(TenantModel):
         # тем днём, когда его сделали (shifts/services.day_revenue).
         REFUNDED = "refunded", "Возврат"
         CANCELLED = "cancelled", "Отменён"
+        MERGED = "merged", "Включён в другой счёт"
         DELIVERY_DEMO = "delivery_demo", "Доставка (симуляция)"
 
     class PayMethod(models.TextChoices):
@@ -154,6 +155,10 @@ class Order(TenantModel):
     drinks_served_at = models.DateTimeField("Напитки поданы", null=True, blank=True)
     closed_at = models.DateTimeField("Закрыт", null=True, blank=True)
 
+    merged_into = models.ForeignKey(
+        "self", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="merged_orders", editable=False, verbose_name="Включён в счёт",
+    )
     tablet_request_id = models.UUIDField(null=True, editable=False)
 
     class Meta:

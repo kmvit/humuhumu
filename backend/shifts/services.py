@@ -78,7 +78,7 @@ def day_penalty(day, penalty_table: str = "") -> Decimal:
         return money(0)
     qs = Order.objects.filter(
         table=penalty_table, created_at__date=day
-    ).exclude(status=Order.Status.CANCELLED)
+    ).exclude(status__in=[Order.Status.CANCELLED, Order.Status.MERGED])
     return money(qs.aggregate(s=Sum("total"))["s"])
 
 

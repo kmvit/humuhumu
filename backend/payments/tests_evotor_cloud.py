@@ -25,7 +25,26 @@ class CloudBridgeTests(APITestCase):
     def call(self, action, body, **headers):
         return self.client.post(f"/api/internal/evotor-cloud/{action}/", body, format='json', **{**self.headers, **headers})
 
+    def test_hall_waits_for_evotor_receipt(self):
+        from core.models import SiteSettings
+        from orders.models import Order
+
+        site = SiteSettings.load()
+        site.plan = site.service_mode = "hall"
+        site.workplaces = ["orders"]
+        site.save()
+        self.order.table = "12"
+        self.order.save(update_fields=["table"])
+        close = self.client.post("/api/orders/close_table/", {"table": "12"}, format="json", **self.headers)
+        self.assertEqual(close.status_code, 409, close.data)
+        self.check_cloud_lifecycle()
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, Order.Status.PAID)
+
     def test_cloud_lifecycle(self):
+        self.check_cloud_lifecycle()
+
+    def check_cloud_lifecycle(self):
         b = {'order_id': self.order.pk, **self.body}
         r = self.call('prepare', b); self.assertEqual(r.status_code, 200, r.data)
         t = r.data

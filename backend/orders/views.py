@@ -134,7 +134,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             from core.plans import RequiresLoyalty
 
             return [IsWaiterOrAdmin(), RequiresLoyalty()]
-        if self.action in ("evotor_lan_pending", "evotor_lan", "close_table", "close", "cancel", "add_items", "tablet_add_items", "remove_item", "item_guest", "item_qty", "confirm", "prepaid", "performer", "refund", "set_comment", "move", "move_items", "serve", "pay_terminal", "pay_result", "kassa_paid"):
+        if self.action in ("evotor_lan_pending", "evotor_lan", "table_bill", "close_table", "close", "cancel", "add_items", "tablet_add_items", "remove_item", "item_guest", "item_qty", "confirm", "prepaid", "performer", "refund", "set_comment", "move", "move_items", "serve", "pay_terminal", "pay_result", "kassa_paid"):
             return [IsWaiterOrAdmin()]
         # item_status — право проверяем внутри по станции позиции
         return [IsAuthenticated()]
@@ -210,7 +210,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
                     raise PermissionDenied("Эта станция недоступна.")
                 if role == "admin" and "orders" not in site.workplaces and self.action in (
                     "create", "tablet_create", "tablet_add_items", "add_items", "confirm", "close",
-                    "close_table", "prepaid", "serve", "tablet_payment", "payment_request", "payment_queue",
+                    "table_bill", "close_table", "prepaid", "serve", "tablet_payment", "payment_request", "payment_queue",
                     "pay_terminal", "kassa_paid", "evotor_lan",
                 ):
                     raise PermissionDenied("Касса выключена владельцем.")
@@ -1322,6 +1322,8 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             return Response(
                 {"detail": "Позиция не найдена"}, status=status.HTTP_404_NOT_FOUND
             )
+        if self._items_committed(order):
+            return Response({"detail": "Состав чека уже зафиксирован."}, status=409)
         guest = request.data.get("guest")
         item.guest = int(guest) if guest else None
         item.save(update_fields=["guest"])
@@ -1398,11 +1400,23 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         return method if method in Order.PayMethod.values else Order.PayMethod.CASH
 
     @staticmethod
-    def _manual_payment_conflict(request, order):
+    def _table_register_required(request):
+        from django.conf import settings
+        from payments.providers import kassa_available
+
+        site = SiteSettings.load()
+        return site.service_mode == SiteSettings.ServiceMode.HALL and (
+            site.kassa == SiteSettings.Kassa.EVOTOR or kassa_available()
+            or request.get_host().split(":")[0].lower() in settings.EVOTOR_LAN_PAYMENT_HOSTS
+        )
+
+    def _manual_payment_conflict(self, request, order):
         from django.conf import settings
 
         if order.paid_at:
             return None
+        if order.table and self._table_register_required(request):
+            return Response({"detail": "Отправьте заказ на подключённую кассу."}, status=409)
         expected = request.data.get("expected_payable")
         if expected is not None:
             try:
@@ -1551,6 +1565,14 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         pay_result, в бою — вебхуком провайдера (payments.services.apply_payment_result).
         """
         order = self._lock_order(self.get_object().pk)
+        if "expected_table" in request.data:
+            from payments.providers import kassa_available
+
+            if not kassa_available():
+                return Response({"detail": "Касса отключена. Обновите список заказов."}, status=409)
+            if (not order.table or order.table != request.data["expected_table"]
+                    or f"{order.payable:.2f}" != request.data.get("expected_payable")):
+                return Response({"detail": "Счёт изменился. Проверьте стол и сумму."}, status=409)
         method = str(request.data.get("method", Payment.Method.CARD))
         try:
             start_terminal_payment(order, method=method)
@@ -1609,11 +1631,48 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
                 {"detail": "Нет ожидающего оплату платежа"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if order.table and payment.provider != "mock" and self._table_register_required(request):
+            return Response({"detail": "Дождитесь подтверждения оплаты от кассы."}, status=409)
         success = str(request.data.get("result", "")) == "success"
         fiscal = str(request.data.get("fiscal_receipt", "")).strip()
         apply_payment_result(payment, success=success, fiscal_receipt=fiscal, user=request.user)
         order.refresh_from_db()
         return Response(OrderSerializer(order).data)
+
+    @action(detail=False, methods=["post"])
+    @transaction.atomic
+    def table_bill(self, request):
+        """Один чек по выбранным позициям стола. Ноль означает общие позиции."""
+        from .table_bills import prepare_bill, BillConflict
+
+        site = SiteSettings.load()
+        if site.service_mode != "hall" or tablet_simulator.enabled(request):
+            return Response({"detail": "Расчёт недоступен в этом режиме."}, status=409)
+        from django.conf import settings
+        host = request.get_host().split(":")[0].lower()
+        if site.kassa == SiteSettings.Kassa.EVOTOR:
+            route = "cloud"
+        elif host in settings.EVOTOR_LAN_PAYMENT_HOSTS:
+            route = "lan"
+        elif self._table_register_required(request):
+            route = "aqsi"
+        else:
+            route = "manual"
+        method = request.data.get("method")
+        if route != request.data.get("route") or (route == "manual" and method not in ("cash", "card")):
+            return Response({"detail": "Проверьте кассу и способ оплаты. Обновите страницу."}, status=409)
+
+        try:
+            bill = prepare_bill(request.data, self._items_committed, self._sync_times)
+            if route == "manual":
+                record_manual_payment(bill, method, request.user)
+            elif route == "aqsi":
+                start_terminal_payment(bill)
+            # Эвотор принимает чек через облачный мост или по локальной сети устройства.
+        except (BillConflict, PaymentError) as exc:
+            transaction.set_rollback(True)
+            return Response({"detail": str(exc)}, status=409)
+        return Response({"order_id": bill.pk, "route": route, "amount": f"{bill.payable:.2f}"})
 
     @action(detail=False, methods=["post"])
     @transaction.atomic
@@ -1627,6 +1686,8 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         method = self._pay_method(request)
         # по заказу: закрываем и создаём Payment на каждый (единый реестр платежей)
         open_orders = list(Order.objects.select_for_update().filter(table=table, status=Order.Status.OPEN).order_by("pk"))
+        if any(not order.paid_at for order in open_orders) and self._table_register_required(request):
+            return Response({"detail": "Отправьте заказы стола на подключённую кассу."}, status=409)
         if cloud_transfers().filter(order_id__in=[order.pk for order in open_orders]).exists():
             return Response({"detail": "Заказы Эвотора выдаются отдельно после оплаты и готовности."}, status=400)
         if tablet_simulator.enabled(request) and any(not order.paid_at for order in open_orders):

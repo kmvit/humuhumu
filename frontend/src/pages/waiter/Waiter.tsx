@@ -1,3 +1,7 @@
+import { loadLink, sendLanOrder } from "../../evotorLan";
+import KassaPaid from "../counter/KassaPaid";
+import { useCloudOrders, EvotorCloudOrder } from "../counter/EvotorCloud";
+import { EvotorLanSettings, EvotorLanOrder, useEvotorPayments } from "../counter/EvotorLan";
 import Hall from "../Hall";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { get, patch, post, ApiError } from "../../api";
@@ -64,11 +68,19 @@ export default function Waiter() {
   const [busyClose, setBusyClose] = useState<number | null>(null);
   const [requestingPayment, setRequestingPayment] = useState<number | null>(null);
   // какой счёт сейчас на выборе способа оплаты: id заказа или "table" (весь стол)
-  const [payFor, setPayFor] = useState<number | "table" | null>(null);
+  const [payFor, setPayFor] = useState<number | null>(null);
+  const [bill, setBill] = useState<{
+    table: string; guest: number | null; lines: number[][]; amount: string; label: string;
+  } | null>(null);
   const [busyServe, setBusyServe] = useState<string | null>(null);
   const seenServe = useRef<Set<string> | null>(null);
   const notify = useToast();
   const site = useSite();
+  const cloud = !!site?.evotor_cloud;
+  const lan = !cloud && !!site?.evotor_lan_payment;
+  const aqsi = !cloud && !lan && !!site?.kassa_payment;
+  const cloudOrders = useCloudOrders(cloud || orders.some(o => o.evotor_cloud), reload);
+  const lanMessage = useEvotorPayments(lan, reload);
   const [preparing, setPreparing] = useState<number | null>(null);
   function source(station: Station) {
     if (!workplaceEnabled(site, station)) return station === "kitchen" ? "Касса · блюда" : "Касса · напитки";
@@ -124,6 +136,7 @@ export default function Waiter() {
 
   // при открытии стола подставляем N = число уже отмеченных гостей (минимум 2)
   useEffect(() => {
+    setBill(null);
     if (!selected) return;
     const os = byTable[selected] ?? [];
     const maxG = Math.max(0, ...os.flatMap((o) => o.items.map((i) => i.guest ?? 0)));
@@ -174,6 +187,8 @@ export default function Waiter() {
     try {
       await patch(`/orders/${order.id}/item_guest/`, { item_id: item.id, guest: next || null });
       await reload();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Обновите стол и проверьте гостя.", "bad");
     } finally {
       setBusyGuest(null);
     }
@@ -250,7 +265,27 @@ export default function Waiter() {
   }
 
   const selOrders = selected ? byTable[selected] ?? [] : [];
-  const selTotal = selOrders.reduce((s, o) => s + Number(o.total), 0);
+  const selTotal = selOrders.reduce((s, o) => s + (o.paid_at ? 0 : Number(o.payable)), 0);
+  const unpaid = selOrders.filter(o => !o.paid_at);
+  const sending = closing || busyClose !== null;
+
+  async function sendBill(rows: Order[]) {
+    setClosing(true);
+    try {
+      for (const row of rows) {
+        await post(`/orders/${row.id}/pay_terminal/`, {
+          expected_table: row.table, expected_payable: row.payable,
+        });
+      }
+      notify("Заказы переданы на кассу. Дождитесь оплаты.");
+    } catch (e) {
+      notify((e instanceof ApiError ? e.message + " " : "") + "Проверьте на кассе, какие заказы приняты.", "bad");
+    } finally {
+      setPayFor(null);
+      await reload();
+      setClosing(false);
+    }
+  }
 
   // разбивка суммы по гостям (0 = общий)
   const breakdownOf = (list: Order[]) => {
@@ -262,7 +297,10 @@ export default function Waiter() {
       }
     return [...map.entries()].sort((a, b) => a[0] - b[0]);
   };
-  const guestBreakdown = breakdownOf(selOrders);
+  const guestBreakdown = breakdownOf(unpaid).map(([g, sum]) => {
+    const discount = unpaid.reduce((n, o) => o.items.every(i => (i.guest ?? 0) === g) ? n + Number(o.bonus_spent) : n, 0);
+    return [g, sum - discount] as const;
+  });
   const hasGuests = guestBreakdown.some(([g]) => g !== 0);
 
   async function saveComment(order: Order) {
@@ -278,6 +316,8 @@ export default function Waiter() {
       await post(`/orders/${order.id}/close/`, { pay_method: method });
       setPayFor(null);
       await reload();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Обновите заказы и проверьте статус оплаты.", "bad");
     } finally {
       setBusyClose(null);
     }
@@ -321,15 +361,55 @@ export default function Waiter() {
     }
   }
 
-  async function closeTable(table: string, method: PayMethod) {
+  const route = cloud ? "cloud" : lan ? "lan" : aqsi ? "aqsi" : "manual";
+  const canBill = unpaid.length > 0 && unpaid.every(o =>
+    o.status === "open" && !o.payment_pending && !o.kassa_waiting && !o.evotor_receipt_sent && !o.tablet_payment_state);
+
+  function chooseBill(guest: number | null) {
+    if (!selected || !canBill) return;
+    const lines: number[][] = [];
+    let cents = 0;
+    for (const order of unpaid) {
+      const items = order.items.filter(i => guest === null || (i.guest ?? 0) === guest);
+      if (!items.length) continue;
+      if (items.length !== order.items.length && Number(order.bonus_spent)) {
+        notify("Сначала отмените списание бонусов или рассчитайте весь заказ.", "bad");
+        return;
+      }
+      for (const item of items) {
+        lines.push([order.id, item.id, item.quantity, item.guest ?? 0]);
+        cents += Math.round(Number(item.subtotal) * 100);
+      }
+      cents -= Math.round(Number(order.bonus_spent) * 100);
+    }
+    setPayFor(null);
+    setBill({ table: selected, guest, lines, amount: (cents / 100).toFixed(2),
+      label: guest === null ? "Весь стол" : guest === 0 ? "Общие позиции" : `Гость ${guest}` });
+  }
+
+  async function settleBill(method?: PayMethod) {
+    if (!bill || closing || bill.table !== selected) return;
     setClosing(true);
     try {
-      await post("/orders/close_table/", { table, pay_method: method });
-      setPayFor(null);
-      setSelected(null);
-      await reload();
+      const link = lan ? loadLink() : null;
+      if (lan && !link) throw new Error("Сначала подключите Эвотор по Wi-Fi.");
+      const { table, guest, lines, amount } = bill;
+      const result = await post<{order_id: number}>("/orders/table_bill/", { table, guest, lines, amount, route, method });
+      if (cloud) await post("/evotor-cloud/admin/order/", { order_id: result.order_id });
+      if (link) {
+        const receipt = await sendLanOrder(result.order_id, link);
+        if (!["receipt_opened", "receipt_paid"].includes(receipt.status)) {
+          throw new Error(receipt.message || "Проверьте чек на Эвоторе.");
+        }
+      }
+      notify(route === "manual" ? `${bill.label} · оплачено` : "Чек передан на кассу. Дождитесь оплаты.", "ok");
+      if (route === "manual" && bill.guest === null) setSelected(null);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Обновите стол и проверьте статус оплаты.", "bad");
     } finally {
+      setBill(null);
       setClosing(false);
+      await reload();
     }
   }
 
@@ -385,6 +465,8 @@ export default function Waiter() {
 
   return (
     <>
+      {lan && <EvotorLanSettings />}
+      {lanMessage && <p role="status">{lanMessage}</p>}
       <div className="between">
         <h1 className="h1">Столы</h1>
         <div className="wrap">
@@ -713,7 +795,7 @@ export default function Waiter() {
                           )}
                           <button
                             className={"badge guest-chip ml-2" + (it.guest ? " open" : "")}
-                            disabled={busyGuest === it.id}
+                            disabled={busyGuest === it.id || sending || o.status !== "open" || !!o.paid_at || !!o.payment_pending || !!o.evotor_receipt_sent}
                             title="Тап — сменить гостя"
                             onClick={() => cycleGuest(o, it)}
                           >
@@ -908,6 +990,19 @@ export default function Waiter() {
                         </button>
                       )}
                     </div>
+                  ) : !o.paid_at && (cloud || o.evotor_cloud || lan || aqsi || (!DEV && o.kassa_waiting)) ? (
+                    <div className="rule-top mt-3">
+                      {o.kassa_waiting ? <KassaPaid order={o} onDone={reload} disabled={sending} />
+                        : cloud || o.evotor_cloud ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} />
+                        : o.payment_pending || o.status === "awaiting" ? <p>Ожидаем оплату</p>
+                        : lan ? <EvotorLanOrder orderId={o.id} />
+                        : <>
+                          {bonusOn && <BonusPanel order={o} onDone={reload} canRedeem={canRedeem} />}
+                          <button className="btn block mt-2" disabled={sending} onClick={() => sendBill([o])}>
+                            На кассу · {Number(o.payable).toLocaleString("ru")} ₽
+                          </button>
+                        </>}
+                    </div>
                   ) : o.status === "awaiting" ? (
                     <div className="rule-top mt-3">
                       <div className="inline">
@@ -984,8 +1079,9 @@ export default function Waiter() {
                 <div className="stack tight mt-3">
                   {guestBreakdown.map(([g, sum]) => (
                     <div className="between" key={g}>
-                      <span>{g === 0 ? "Общий" : `Гость ${g}`}</span>
+                      <span>{g === 0 ? "Общие позиции" : `Гость ${g}`}</span>
                       <span className="num">{sum.toLocaleString("ru")} ₽</span>
+                      <button className="btn sm" disabled={sending || !canBill} onClick={() => chooseBill(g)}>Рассчитать</button>
                     </div>
                   ))}
                 </div>
@@ -993,31 +1089,25 @@ export default function Waiter() {
             </div>
           )}
 
-          {payFor === "table" ? (
+          {bill && bill.table === selected ? (
             <div className="rule-top mt-4">
-              <div className="muted sm center">Оплата всего стола · {selTotal.toLocaleString("ru")} ₽</div>
-              <div className="grid cols-2 mt-2">
-                <button className="btn" disabled={closing} onClick={() => closeTable(selected, "cash")}>
-                  <Icon name="cash" size={17} /> Наличными
-                </button>
-                <button className="btn" disabled={closing} onClick={() => closeTable(selected, "card")}>
-                  <Icon name="card" size={17} /> Картой
-                </button>
-              </div>
-              <button className="btn sm ghost block mt-2" onClick={() => setPayFor(null)}>Отмена</button>
+              <strong>{bill.label} · {Number(bill.amount).toLocaleString("ru")} ₽</strong>
+              {route === "manual" ? (
+                <div className="grid cols-2 mt-2">
+                  <button className="btn" disabled={sending} onClick={() => settleBill("cash")}>Наличными</button>
+                  <button className="btn" disabled={sending} onClick={() => settleBill("card")}>Картой</button>
+                </div>
+              ) : <button className="btn block mt-2" disabled={sending} onClick={() => settleBill()}>На кассу</button>}
+              <button className="btn sm ghost block mt-2" disabled={sending} onClick={() => setBill(null)}>Отмена</button>
             </div>
           ) : (
             <div className="wrap mt-4">
-              <button className="btn sm" onClick={() => setComposeFor(selected)}>
+              <button className="btn sm ghost" onClick={() => setComposeFor(selected)}>
                 <Icon name="plus" size={16} /> Новый заказ
               </button>
-              {selOrders.length > 1 && !selOrders.some((o) => o.tablet_payment_state) && (
-                <button
-                  className="btn sm ghost"
-                  onClick={() => setPayFor("table")}
-                  disabled={closing}
-                >
-                  <Icon name="check" size={16} /> Закрыть весь стол{selTotal ? ` · ${selTotal.toLocaleString("ru")} ₽` : ""}
+              {canBill && (
+                <button className="btn" disabled={sending} onClick={() => chooseBill(null)}>
+                  Рассчитать весь стол · {selTotal.toLocaleString("ru")} ₽
                 </button>
               )}
             </div>

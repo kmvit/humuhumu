@@ -76,7 +76,7 @@ def _sold(penalty_table: str, start, end):
     """Оплаченные в окне заказы. Возвращённые остаются: продажа была."""
     return _base(penalty_table).filter(
         paid_at__gte=start, paid_at__lt=end
-    ).exclude(status=Order.Status.CANCELLED)
+    ).exclude(status__in=[Order.Status.CANCELLED, Order.Status.MERGED])
 
 
 def _refunded(penalty_table: str, start, end):

@@ -19,7 +19,7 @@ from rest_framework.test import APITestCase
 
 from catalog.models import Category, Modifier, ModifierGroup, Product, ProductVariant
 from core.models import Organization, SiteSettings
-from orders.models import Order, OrderItemModifier
+from orders.models import Order, OrderItemModifier, Table
 from users.models import User
 
 from .models import AcquiringCredentials, Payment
@@ -626,3 +626,167 @@ class KassaRefusalTests(KassaBase):
         self.aqsi.key_ok = True
         self.assertEqual(self.to_kassa(self.place()).status_code, 200)
         self.assertIsNone(self.panel()["last_error"])
+
+
+class HallRegisterTests(KassaBase):
+    def setUp(self):
+        super().setUp()
+        site = SiteSettings.load()
+        site.plan = site.service_mode = "hall"
+        site.prepay_required = False
+        site.workplaces = ["orders", "kitchen"]
+        site.save()
+        self.client.force_authenticate(User.objects.create_user("cashier", role="waiter"))
+        Table.objects.create(name="12")
+
+    def create_table_order(self):
+        result = self.client.post("/api/orders/tablet-create/", {
+            "table": "12", "tablet_request_id": str(uuid.uuid4()),
+            "items": [{"variant": self.variant.pk, "quantity": 1}],
+        }, format="json")
+        self.assertEqual(result.status_code, 201, result.data)
+        return Order.objects.get(pk=result.data["id"])
+
+    def send(self, order, table="12", amount="240.00"):
+        return self.client.post(f"/api/orders/{order.pk}/pay_terminal/", {
+            "expected_table": table, "expected_payable": amount,
+        }, format="json")
+
+    def test_table_waits_for_each_receipt(self):
+        first, second = self.create_table_order(), self.create_table_order()
+        for order in (first, second):
+            result = self.send(order)
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertTrue(result.data["kassa_waiting"])
+            self.assertEqual(result.data["status"], "awaiting")
+            self.assertEqual(Payment.objects.get(order=order).status, Payment.Status.PENDING)
+        self.send(first)
+        fake = self.client.post(f"/api/orders/{first.pk}/pay_result/", {"result": "success"})
+        self.assertEqual(fake.status_code, 409)
+        self.assertEqual(len(self.aqsi.orders), 2)
+        self.assertEqual(Payment.objects.count(), 2)
+        for order in (first, second):
+            self.aqsi.paid(Payment.objects.get(order=order).external_id)
+            self.age(order)
+            board = self.client.get("/api/orders/?status=open")
+            self.assertEqual([o["id"] for o in board.data], [second.pk] if order == first else [])
+            order.refresh_from_db()
+            self.assertEqual(order.status, Order.Status.PAID)
+            self.assertEqual(Payment.objects.get(order=order).provider, "aqsi")
+
+    def test_failure_does_not_allow_manual_payment(self):
+        order = self.create_table_order()
+        self.assertEqual(self.send(order, table="14").status_code, 409)
+        self.assertEqual(self.send(order, amount="100.00").status_code, 409)
+        self.aqsi.key_ok = False
+        self.assertEqual(self.send(order).status_code, 400)
+        self.assertEqual(self.client.post("/api/orders/close_table/", {"table": "12"}).status_code, 409)
+        self.assertEqual(self.client.post(f"/api/orders/{order.pk}/close/", {}).status_code, 409)
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.Status.OPEN)
+        self.assertFalse(Payment.objects.exists())
+
+    def test_no_register_manual_payment(self):
+        order = self.create_table_order()
+        site = SiteSettings.load()
+        site.kassa = SiteSettings.Kassa.NONE
+        site.save()
+        self.assertEqual(self.send(order).status_code, 409)
+        result = self.client.post("/api/orders/close_table/", {"table": "12", "pay_method": "cash"})
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(Payment.objects.get(order=order).provider, "manual")
+
+    def grouped(self, *guests):
+        order = self.create_table_order()
+        order.items.update(guest=guests[0], status="ready")
+        for guest in guests[1:]:
+            order.items.create(variant=self.variant, unit_price=240, quantity=1, guest=guest, status="ready")
+        order.drinks_served_at = order.drinks_ready_at = timezone.now()
+        order.recalc_total()
+        order.save()
+        return order
+
+    def selection(self, guest, *orders, route="aqsi"):
+        lines = [[o.pk, i.pk, i.quantity, i.guest or 0] for o in orders for i in o.items.all()
+                 if guest is None or (i.guest or 0) == guest]
+        return dict(table="12", guest=guest, lines=lines, amount=str(240 * len(lines)), route=route, method="cash")
+
+    def checkout(self, data, expected=200):
+        result = self.client.post("/api/orders/table_bill/", data, format="json")
+        self.assertEqual(result.status_code, expected, result.data)
+        if expected == 200:
+            return Order.objects.get(pk=result.data["order_id"])
+
+    def test_guest_from_two_orders_then_remaining_table(self):
+        a, b = self.grouped(1, 2), self.grouped(1, None)
+        data = self.selection(1, a, b)
+        first = self.checkout(data)
+        self.assertEqual(first.total, 480)
+        self.assertEqual(first.status, "awaiting")
+        self.assertTrue(first.drinks_served_at)
+        self.assertEqual(list(first.items.values_list("guest", flat=True)), [1, 1])
+        self.assertEqual(len(self.aqsi.orders), 1)
+        self.checkout(data, 409)
+        self.assertEqual(len(self.aqsi.orders), 1)
+        self.aqsi.paid(Payment.objects.get(order=first).external_id)
+        self.age(first)
+        self.assertEqual(len(self.client.get("/api/orders/?status=open").data), 2)
+        rest = self.checkout(self.selection(None, a, b))
+        self.assertEqual(rest.total, 480)
+        self.assertCountEqual(rest.items.values_list("guest", flat=True), [2, None])
+        self.assertEqual(Order.objects.get(status="merged").merged_into_id, rest.pk)
+        self.assertEqual(len(self.aqsi.orders), 2)
+        self.assertEqual(Payment.objects.count(), 2)
+
+    def test_shared_then_guest_manual(self):
+        site = SiteSettings.load()
+        site.kassa = SiteSettings.Kassa.NONE
+        site.save()
+        order = self.grouped(None, 2)
+        data = self.selection(0, order, route="manual")
+        shared = self.checkout(data)
+        self.checkout(data, 409)
+        self.assertEqual(shared.status, "paid")
+        self.assertIsNone(shared.items.get().guest)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.total), ("open", 240))
+        final = self.checkout(self.selection(2, order, route="manual"))
+        self.assertEqual(final.status, "paid")
+        self.assertEqual(Payment.objects.filter(provider="manual").count(), 2)
+
+    def test_stale_or_failed_split_preserves_original_order(self):
+        order = self.grouped(1, 2)
+        data = self.selection(1, order)
+        self.checkout(dict(data, amount="1"), 409)
+        self.checkout(dict(data, route="manual"), 409)
+        self.checkout(dict(data, guest=2), 409)
+        self.aqsi.key_ok = False
+        self.checkout(data, 409)
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(order.items.count(), 2)
+        self.assertFalse(Payment.objects.exists())
+
+    def test_guest_bill_evotor_waits_for_receipt(self):
+        site = SiteSettings.load()
+        site.kassa = SiteSettings.Kassa.EVOTOR
+        site.save()
+        order = self.grouped(1, 2)
+        guest = self.checkout(self.selection(2, order, route="cloud"))
+        self.assertEqual(guest.total, 240)
+        self.assertEqual(guest.items.get().guest, 2)
+        self.assertEqual(guest.status, "open")
+        self.assertEqual(order.items.get().guest, 1)
+        self.assertFalse(Payment.objects.exists())
+        self.assertEqual(self.client.post(f"/api/orders/{guest.pk}/close/", {}).status_code, 409)
+
+    def test_bill_unavailable_on_counter_and_for_cook(self):
+        order = self.grouped(1, 2)
+        data = self.selection(1, order)
+        self.client.force_authenticate(User.objects.create_user("cook-bill", role="cook"))
+        self.checkout(data, 403)
+        self.client.force_authenticate(User.objects.get(username="cashier"))
+        site = SiteSettings.load()
+        site.plan = site.service_mode = "counter"
+        site.save()
+        self.checkout(data, 409)
+        self.assertFalse(Payment.objects.exists())
