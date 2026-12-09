@@ -159,3 +159,10 @@ export function useOrderingPause(): string | null {
 export function useAppearance() {
   return useContext(AppearanceContext);
 }
+
+export function workplaceEnabled(site: Site | null, purpose: "orders" | "kitchen" | "bar") {
+  if (!site) return false;
+  if (site.service_mode === "counter") return purpose === "orders";
+  if (purpose !== "orders" && !site.features.includes("stations")) return false;
+  return site.workplaces?.includes(purpose) ?? true;
+}

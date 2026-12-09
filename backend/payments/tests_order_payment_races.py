@@ -26,6 +26,7 @@ class OrderPaymentRaceTests(TransactionTestCase):
         self.org.domain = "testserver"
         self.org.save()
         site = SiteSettings.load()
+        site.workplaces = ["orders"]
         site.online_payment_on = True
         site.save()
         self.order = Order.objects.create(total=Decimal("290"), status=Order.Status.UNPAID,

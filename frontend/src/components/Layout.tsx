@@ -1,6 +1,6 @@
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../auth";
-import { useSite } from "../site";
+import { useSite, workplaceEnabled } from "../site";
 import { useTheme } from "../theme";
 import Footer from "./Footer";
 import Icon, { type IconName } from "./Icon";
@@ -93,6 +93,9 @@ export default function Layout() {
     // разделы, которых нет в тарифе, из шапки убираем (пока /api/site/
     // не загрузился — показываем всё, чтобы навигация не мигала)
     .filter((l) => {
+      if (l.to === "/waiter") return workplaceEnabled(site, "orders");
+      if (l.to === "/kitchen") return workplaceEnabled(site, "kitchen");
+      if (l.to === "/bar") return workplaceEnabled(site, "bar");
       if (l.to === "/hall") return site?.service_mode === "hall";
       const need = FEATURE_BY_PATH[l.to];
       return !need || !feats || feats.includes(need);

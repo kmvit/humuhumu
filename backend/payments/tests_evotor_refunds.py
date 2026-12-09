@@ -109,6 +109,11 @@ class RefundTests(APITestCase):
         member.refresh_from_db(); self.assertEqual(member.balance, 0)
 
     def test_demo_readiness_after_partial_refund_and_full_refund_guard(self):
+        from core.models import SiteSettings
+
+        site = SiteSettings.load()
+        site.service_mode = SiteSettings.ServiceMode.COUNTER
+        site.save(update_fields=["service_mode"])
         transfer = EvotorLanTransfer.objects.get(order=self.order)
         transfer.payload.update(lifecycle=True, payment_timing='before')
         transfer.save(update_fields=['payload'])

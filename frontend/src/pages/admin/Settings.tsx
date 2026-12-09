@@ -43,7 +43,7 @@ const SECTIONS: { key: string; label: string; note: string; icon: IconName; body
     ) },
   { key: "staff", label: "Сотрудники", note: "Входы и роли", icon: "user",
     body: () => <><Staff /><ItemRemovalCode /></> },
-  { key: "workplaces", label: "Рабочие места", note: "Планшеты зала, кухни и бара", icon: "store",
+  { key: "workplaces", label: "Рабочие места", note: "Касса, кухня и бар", icon: "store",
     body: () => <Workplaces /> },
   { key: "subscription", label: "Подписка", note: "Тариф и формат работы", icon: "wallet",
     body: () => (

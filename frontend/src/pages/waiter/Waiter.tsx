@@ -11,7 +11,7 @@ import Compose from "./Compose";
 import Modal from "../../components/ui/Modal";
 import Stepper from "../../components/ui/Stepper";
 import BonusPanel from "./BonusPanel";
-import { useSite, useFeature } from "../../site";
+import { useSite, useFeature, workplaceEnabled } from "../../site";
 import TabletPaymentStatus from "../counter/TabletPaymentStatus";
 
 const STATUS_LABEL: Record<StationStatus, string> = {
@@ -69,6 +69,23 @@ export default function Waiter() {
   const seenServe = useRef<Set<string> | null>(null);
   const notify = useToast();
   const site = useSite();
+  const [preparing, setPreparing] = useState<number | null>(null);
+  function source(station: Station) {
+    if (!workplaceEnabled(site, station)) return station === "kitchen" ? "Касса · блюда" : "Касса · напитки";
+    return station === "kitchen" ? "Кухня" : "Бар";
+  }
+
+  async function readyAtRegister(order: Order, itemId: number) {
+    setPreparing(itemId);
+    try {
+      await patch(`/orders/${order.id}/item_status/`, { item_id: itemId, status: "ready" });
+      await Promise.all([reloadServe(), reload()]);
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Не удалось отметить готовность", "bad");
+    } finally {
+      setPreparing(null);
+    }
+  }
   // Гостя по телефону указываем всегда, когда программа работает: копить
   // бонусы можно и без списания. Списывать — если владелец разрешил персоналу.
   const bonusOn = useFeature("loyalty") && !!site?.bonus_enabled;
@@ -505,7 +522,7 @@ export default function Waiter() {
                       <span className="muted" style={{ fontWeight: 400 }}> · №{o.id}</span>
                     </strong>
                     <span className={"badge " + (station === "kitchen" ? "" : "open")}>
-                      {station === "kitchen" ? "Кухня" : "Бар"}
+                      {source(station)}
                     </span>
                   </div>
                   {o.customer_name && (
@@ -669,10 +686,10 @@ export default function Waiter() {
                   {(o.has_food || o.has_drinks) && (
                     <div className="wrap tight mt-2">
                       {o.has_food && (
-                        <span className={"badge " + STATUS_CLASS[o.food_status]}>Кухня: {STATUS_LABEL[o.food_status]}</span>
+                        <span className={"badge " + STATUS_CLASS[o.food_status]}>{source("kitchen")}: {STATUS_LABEL[o.food_status]}</span>
                       )}
                       {o.has_drinks && (
-                        <span className={"badge " + STATUS_CLASS[o.drinks_status]}>Бар: {STATUS_LABEL[o.drinks_status]}</span>
+                        <span className={"badge " + STATUS_CLASS[o.drinks_status]}>{source("bar")}: {STATUS_LABEL[o.drinks_status]}</span>
                       )}
                     </div>
                   )}
@@ -689,7 +706,11 @@ export default function Waiter() {
                         <span className="row-body">
                           <span>
                           {it.product_name}
-                          <span className="station-tag">{it.station === "kitchen" ? "кухня" : "бар"}</span>
+                          <span className="station-tag">{source(it.station)}</span>
+                          {!workplaceEnabled(site, it.station) && it.status !== "ready" && (
+                            <button className="btn sm" disabled={preparing !== null}
+                              onClick={() => void readyAtRegister(o, it.id)}>Готово на кассе</button>
+                          )}
                           <button
                             className={"badge guest-chip ml-2" + (it.guest ? " open" : "")}
                             disabled={busyGuest === it.id}
@@ -762,7 +783,7 @@ export default function Waiter() {
                         ) : it.status !== "new" ? (
                           <button
                             className="icon-btn"
-                            title="Кухня/бар уже готовят — убрать можно только по коду"
+                            title="Приготовление начато — убрать можно только по коду"
                             onClick={() => { setCodeFor(it.id); setCodeText(""); }}
                           >
                             <Icon name="lock" size={16} />

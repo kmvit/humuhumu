@@ -5,6 +5,7 @@ from rest_framework import serializers
 
 from .demo_access import DEMO_ACCOUNTS, DEMO_HOST
 from .models import SiteSettings
+from .workplaces import PURPOSES
 
 
 #: Лицо заведения для гостей и банка: название, контакты, реквизиты.
@@ -27,6 +28,17 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
     # Настоящая защита — permission-классы на бэке (core/plans.py), фронт
     # только не показывает лишнего.
     features = serializers.SerializerMethodField()
+    workplaces = serializers.ListField(child=serializers.ChoiceField(choices=PURPOSES), required=False)
+
+    def validate_workplaces(self, value):
+        from .plans import features
+
+        if self.instance.service_mode != "hall":
+            raise serializers.ValidationError("Рабочие места доступны в режиме кафе с залом.")
+        if set(value) - {"orders"} and "stations" not in features():
+            raise serializers.ValidationError("На тарифе недоступны кухня и бар.")
+        return [name for name in PURPOSES if name in value]
+
     # Умеет ли заведение принимать оплату картой онлайн. Фронт по этому
     # флагу решает, показывать ли гостю кнопку оплаты. Здесь только
     # «да/нет»: ручка публичная, и название банка с состоянием его
@@ -67,6 +79,8 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        if instance.service_mode == SiteSettings.ServiceMode.COUNTER:
+            data["workplaces"] = ["orders"]
         if self._is_demo_stand():
             # Убираем ранее сохранённые строки логин/пароль из публичного
             # описания, не блокируя редактирование поля about через PATCH.
@@ -139,6 +153,7 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
             "demo_access",
             "theme",
             "service_mode",
+            "workplaces",
             "dark_by_default",
             # бонусная программа — админ правит их из раздела «Бонусы»
             "bonus_enabled",

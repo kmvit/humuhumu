@@ -33,6 +33,7 @@ def build_cafe(org, marker: str):
     with organization_context(org):
         site = SiteSettings.load()
         site.name = f"Кафе {marker}"
+        site.workplaces = ["orders", "kitchen", "bar"]
         site.plan = SiteSettings.Plan.HALL
         site.save()
 
@@ -533,6 +534,7 @@ class BoardsIsolationTests(TestCase):
         with organization_context(org):
             site = SiteSettings.load()
             site.plan = SiteSettings.Plan.HALL
+            site.workplaces = ["orders", "kitchen", "bar"]
             site.save()
             kitchen = Category.objects.create(name=f"Кухня {marker}", station="kitchen")
             bar = Category.objects.create(name=f"Бар {marker}", station="bar")

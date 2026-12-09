@@ -6,8 +6,7 @@
 верхний тариф и прошли мимо нижних, а кофейне без склада и себестоимости
 продукт не нужен вовсе — функциональная граница просто мешала покупать.
 
-Экраны кухни и бара (`stations`) входят в тариф «Зал». Для стойки
-оператор хаба может включить их для конкретного заведения.
+Экраны кухни и бара (`stations`) входят в тариф «Зал».
 
 Тариф заведения (SiteSettings.plan) превращается здесь в набор фич, а
 permission-классы закрывают эндпоинты, которых в тарифе нет. Вьюхи проверяют
@@ -20,7 +19,6 @@ permission-классы закрывают эндпоинты, которых в
 from rest_framework.permissions import BasePermission
 
 from .models import SiteSettings
-from .tenancy import current_organization_or_none
 
 #: Всё, что вообще бывает платного, — полный набор верхнего тарифа.
 ALL_FEATURES = frozenset({"stations", "inventory", "shifts", "finance", "loyalty"})
@@ -84,15 +82,7 @@ def current_plan() -> str:
 
 def features(plan: str | None = None) -> frozenset[str]:
     """Фичи заданного тарифа или текущего заведения с учётом его настроек."""
-    if plan is not None:
-        return PLAN_FEATURES.get(plan, frozenset())
-    plan = current_plan()
-    enabled = PLAN_FEATURES.get(plan, frozenset())
-    if plan == SiteSettings.Plan.COUNTER:
-        organization = current_organization_or_none()
-        if organization and organization.counter_stations_enabled:
-            return enabled | {"stations"}
-    return enabled
+    return PLAN_FEATURES.get(current_plan() if plan is None else plan, frozenset())
 
 
 def requires_feature(name: str) -> type[BasePermission]:

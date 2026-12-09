@@ -107,6 +107,8 @@ export default function Hall({
   children?: ReactNode;
 }) {
   const [zones, setZones] = useState<Zone[]>([]);
+  const [tableName, setTableName] = useState("");
+  const [tableMessage, setTableMessage] = useState("");
   const [registry, setRegistry] = useState<Table[]>([]);
   const [revision, setRevision] = useState<number>();
   const [zone, setZone] = useState(0);
@@ -268,6 +270,23 @@ export default function Hall({
       ),
     });
   }
+  async function createTable() {
+    const name = tableName.trim();
+    if (!name || busy) return;
+    setBusy(true);
+    setTableMessage("");
+    try {
+      const table = await post<Table>("/tables/", { name });
+      setRegistry((rows) => [...rows, table]);
+      setTableName("");
+      place(table);
+      setTableMessage("Стол добавлен в список. Опубликуйте схему, чтобы показать его на карте.");
+    } catch (error) {
+      setTableMessage(error instanceof Error ? error.message : "Не удалось создать стол.");
+    } finally {
+      setBusy(false);
+    }
+  }
   function place(t: Table) {
     const row = {
       id: t.id,
@@ -291,7 +310,10 @@ export default function Hall({
     if (W < 140) {
       Object.assign(row, { width: W - 2, height: 98, x: Math.floor(W / 2) });
     }
-    change({ tables: [...active.tables, row] });
+    setZones((current) => current.map((z) =>
+      z === active ? { ...z, tables: [...z.tables, row] } : z
+    ));
+    tell("Есть несохранённые изменения");
     pick(t.id);
   }
   async function save(publish: boolean) {
@@ -303,6 +325,7 @@ export default function Hall({
     try {
       const result = await post<Plan>(url, { revision, zones, publish });
       setRevision(result.revision);
+      if (publish) setTableMessage("");
       tell(publish ? "Схема опубликована" : "Черновик сохранён");
     } catch (error) {
       tell(error instanceof Error ? error.message : "Ошибка сохранения");
@@ -515,6 +538,20 @@ export default function Hall({
         </div>
         {edit && (
           <aside>
+            <form className="hall-line" onSubmit={(event) => {
+              event.preventDefault();
+              void createTable();
+            }}>
+              <label>
+                Номер или название стола
+                <input value={tableName} maxLength={32} placeholder="Например, 12"
+                  disabled={busy} onChange={(e) => setTableName(e.target.value)} />
+              </label>
+              <button type="submit" className="publish" disabled={busy || !tableName.trim()}>
+                + Добавить стол
+              </button>
+              {tableMessage && <small role="status">{tableMessage}</small>}
+            </form>
             <label>
               Название зоны
               <input

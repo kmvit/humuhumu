@@ -79,71 +79,6 @@ class CounterModeTests(OrderFlowBase):
 
     # ——— стойка ———
 
-    def test_counter_with_stations_prepares_mixed_order_before_handoff(self):
-        self.set_mode("counter")
-        organization = self.waiter.organization
-        organization.counter_stations_enabled = True
-        organization.save(update_fields=["counter_stations_enabled"])
-        cook = User.objects.create_user("cook", role=User.Role.COOK)
-        bar = User.objects.create_user("bar", role=User.Role.BAR)
-        kitchen = Category.objects.create(name="Панини", station=Category.Station.KITCHEN)
-        panini = Product.objects.create(name="Панини", category=kitchen)
-        ProductVariant.objects.create(product=panini, price=Decimal("350"))
-
-        site = self.client.get("/api/site/").data
-        self.assertEqual(site["service_mode"], "counter")
-        self.assertIn("stations", site["features"])
-        response = self.client.post(
-            "/api/orders/place/",
-            {"customer_name": "Гость", "items": [
-                {"product": self.latte.pk, "quantity": 2},
-                {"product": panini.pk, "quantity": 1},
-            ]},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 201)
-        order = Order.objects.get()
-        url = f"/api/orders/{order.pk}"
-
-        self.client.force_authenticate(self.waiter)
-        for state in ("in_progress", "ready"):
-            response = self.client.patch(f"{url}/work_status/", {"status": state})
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.data["food_status"], "new")
-            self.assertEqual(response.data["drinks_status"], state)
-            order.refresh_from_db()
-            self.assertIsNone(order.food_started_at)
-            self.assertIsNone(order.food_ready_at)
-        self.assertEqual(self.client.post(f"{url}/close/").status_code, 409)
-        self.client.patch(f"{url}/work_status/", {"status": "new"})
-
-        self.client.force_authenticate(cook)
-        kitchen_orders = self.client.get("/api/orders/?station=kitchen").data
-        self.assertEqual([row["daily_number"] for row in kitchen_orders], [order.daily_number])
-        self.assertEqual(
-            self.client.patch(f"{url}/drinks_status/", {"status": "ready"}).status_code,
-            403,
-        )
-        response = self.client.patch(f"{url}/food_status/", {"status": "ready"})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["food_status"], "ready")
-        self.assertEqual(response.data["drinks_status"], "new")
-
-        self.client.force_authenticate(self.waiter)
-        self.assertEqual(self.client.post(f"{url}/close/").status_code, 409)
-
-        self.client.force_authenticate(bar)
-        bar_orders = self.client.get("/api/orders/?station=bar").data
-        self.assertEqual([row["daily_number"] for row in bar_orders], [order.daily_number])
-        response = self.client.patch(f"{url}/drinks_status/", {"status": "ready"})
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(all(item["status"] == "ready" for item in response.data["items"]))
-
-        self.client.force_authenticate(self.waiter)
-        self.assertEqual(self.client.post(f"{url}/close/").status_code, 200)
-        order.refresh_from_db()
-        self.assertEqual(order.status, Order.Status.PAID)
-
     def test_counter_order_goes_straight_to_work(self):
         self.set_mode("counter")
         res = self.place()
@@ -243,10 +178,18 @@ class CounterModeTests(OrderFlowBase):
     # ——— экран стойки ———
 
     def test_work_status_moves_whole_order(self):
-        """Один человек собирает всё — статус ставится на заказ целиком."""
+        """Одно действие на стойке меняет готовность и блюда, и напитка."""
         self.set_mode("counter")
-        self.place()
+        kitchen = Category.objects.create(name="Блюда", station="kitchen")
+        meal = Product.objects.create(name="Омлет", category=kitchen)
+        ProductVariant.objects.create(product=meal, price=350)
+        response = self.client.post("/api/orders/place/", {
+            "customer_name": "Гость",
+            "items": [{"product": p.pk, "quantity": 1} for p in (self.latte, meal)],
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
         order = Order.objects.get()
+        self.assertEqual(order.items.count(), 2)
         self.auth(self.waiter)
         res = self.client.patch(
             f"/api/orders/{order.id}/work_status/", {"status": "ready"}, format="json"
@@ -882,7 +825,7 @@ class PrepayCounterTests(OrderFlowBase):
     def test_unpaid_order_does_not_reach_the_stations(self):
         self.place()
         self.auth(self.waiter)
-        self.assertEqual(len(self.client.get("/api/orders/?station=bar").data), 0)
+        self.assertEqual(self.client.get("/api/orders/?station=bar").status_code, 403)
         self.assertEqual(len(self.client.get("/api/orders/?status=open").data), 0)
 
     def test_barista_still_sees_it_in_its_own_column(self):
@@ -1277,6 +1220,24 @@ class HallPlanTests(OrderFlowBase):
 
     def save(self):
         return self.client.post(self.url, self.payload, format="json")
+
+    def test_owner_creates_table_for_registry_and_plan(self):
+        url = "/api/tables/"
+        self.client.force_authenticate(self.waiter)
+        self.assertEqual(self.client.post(url, {"name": "12"}).status_code, 403)
+        self.client.force_authenticate(self.admin)
+        created = self.client.post(url, {"name": " 12 "})
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data["name"], "12")
+        self.assertEqual(self.client.post(url, {"name": "12"}).status_code, 409)
+        self.assertEqual(self.client.post(url, {"name": " "}).status_code, 400)
+        self.payload["zones"][0]["tables"][0]["id"] = created.data["id"]
+        self.assertEqual(self.save().status_code, 200)
+        self.client.force_authenticate(self.waiter)
+        self.assertIn(created.data, self.client.get(url).data)
+        self.client.force_authenticate(self.admin)
+        self.set_mode("counter")
+        self.assertEqual(self.client.post(url, {"name": "13"}).status_code, 403)
 
     def test_publication_and_roles(self):
         self.assertEqual(self.save().status_code, 200)

@@ -3,6 +3,7 @@ import { del, get, patch, post, ApiError } from "../../api";
 import Icon from "../../components/Icon";
 import Modal from "../../components/ui/Modal";
 import { useToast } from "../../components/ui/Toast";
+import { useSite } from "../../site";
 import type { Role, StaffMember } from "../../types";
 
 /** Раздел «Сотрудники» в панели владельца.
@@ -14,7 +15,7 @@ import type { Role, StaffMember } from "../../types";
  */
 
 const ROLES: { key: StaffRole; name: string; note: string }[] = [
-  { key: "waiter", name: "Официант", note: "Столы, заказы, оплата" },
+  { key: "waiter", name: "Официант / кассир", note: "Столы, заказы, оплата" },
   { key: "cook", name: "Повар", note: "Экран кухни" },
   { key: "bar", name: "Бар", note: "Экран бара" },
   { key: "warehouse", name: "Менеджер", note: "Склад, смены, финансы" },
@@ -34,6 +35,7 @@ type Draft = {
 const EMPTY: Draft = { username: "", name: "", role: "waiter", password: "" };
 
 export default function Staff() {
+  const counter = useSite()?.service_mode === "counter";
   const [people, setPeople] = useState<StaffMember[]>([]);
   const [showDismissed, setShowDismissed] = useState(false);
   const [form, setForm] = useState<Draft | null>(null);
@@ -246,7 +248,7 @@ export default function Staff() {
                   onClick={() => setForm({ ...form, role: r.key })}
                 >
                   <strong>{r.name}</strong>
-                  <span className="muted">{r.note}</span>
+                  <span className="muted">{counter && (r.key === "cook" || r.key === "bar") ? "Только смены" : r.note}</span>
                 </button>
               ))}
             </div>

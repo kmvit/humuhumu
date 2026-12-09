@@ -36,10 +36,6 @@ class Organization(models.Model):
         "Активно", default=True,
         help_text="Выключенное заведение не отвечает по своему домену",
     )
-    counter_stations_enabled = models.BooleanField(
-        "Экраны кухни и бара на стойке", default=False,
-        help_text="Разделяет приготовление по станциям при выдаче заказа по номеру.",
-    )
     created_at = models.DateTimeField("Создано", auto_now_add=True)
     # Заполняет внешняя установка, когда приходит за лицензией: по ним
     # видно, жива ли точка и не отстала ли по версии.
@@ -136,6 +132,7 @@ class SiteSettings(TenantMixin):
     # заведение не может — ни в панели, ни запросом в API. Ставит подписка
     # (billing.Subscription.save) или сверка лицензии, оба через
     # core.plans.mode_for_plan.
+    workplaces = models.JSONField("Рабочие места кафе", default=list, blank=True, editable=False)
     service_mode = models.CharField(
         "Формат обслуживания",
         max_length=16,
@@ -388,26 +385,4 @@ class TabletBinding(TenantModel):
     class Meta(TenantModel.Meta):
         constraints = [
             models.UniqueConstraint(fields=["organization", "generation"], name="tablet_org_generation")
-        ]
-
-
-class Workplace(TenantModel):
-    class Purpose(models.TextChoices):
-        ORDERS = "orders", "Заказы и расчёт"
-        KITCHEN = "kitchen", "Кухня"
-        BAR = "bar", "Бар"
-
-    name = models.CharField(max_length=60)
-    purpose = models.CharField(max_length=8, choices=Purpose.choices)
-    invite_digest = models.CharField(max_length=64, null=True, unique=True)
-    invite_expires_at = models.DateTimeField(null=True)
-    public_key = models.CharField(max_length=160, null=True)
-    paired_at = models.DateTimeField(null=True)
-    revoked_at = models.DateTimeField(null=True)
-
-    class Meta(TenantModel.Meta):
-        constraints = [
-            models.UniqueConstraint(fields=["organization", "public_key"],
-                                    condition=models.Q(public_key__isnull=False, revoked_at__isnull=True),
-                                    name="one_active_workplace_per_tablet"),
         ]

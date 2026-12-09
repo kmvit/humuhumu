@@ -22,6 +22,7 @@ export interface Site {
   demo_access?: { username: string; label: string; password: string }[];
   /** Зал с официантами или стойка с выдачей по номеру. */
   service_mode: "hall" | "counter";
+  workplaces?: ("orders" | "kitchen" | "bar")[];
   theme: AppTheme;
   /** Какой режим видит гость, пока сам не переключил. */
   dark_by_default: boolean;

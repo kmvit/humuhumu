@@ -15,7 +15,7 @@ from catalog.views import (
     ModifierGroupViewSet,
     ProductViewSet,
 )
-from core import tablet, workplaces
+from core import tablet
 from core.branding import app_icon, manifest
 from finance.views import ExpenseCategoryViewSet, ExpenseViewSet, PayrollViewSet
 from core.views import SiteSettingsView, item_removal_code, license_refresh, license_status
@@ -95,10 +95,6 @@ api_patterns = [
     # авторизация
     path("pos/tablet/challenge/", tablet.challenge),
     path("pos/tablet/binding/", tablet.binding),
-    path("pos/workplaces/", workplaces.manage),
-    path("pos/workplaces/<int:pk>/invite/", workplaces.reissue),
-    path("pos/workplaces/<int:pk>/disconnect/", workplaces.disconnect),
-    path("pos/workplaces/device/", workplaces.device),
     path("auth/token/", LoginView.as_view(), name="token_obtain_pair"),
     path("auth/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
     path("auth/register/", RegisterView.as_view(), name="register"),

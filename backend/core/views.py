@@ -31,6 +31,8 @@ class SiteSettingsView(generics.RetrieveUpdateAPIView):
         return SiteSettings.load()
 
     def perform_update(self, serializer):
+        if "workplaces" in self.request.data and self.request.user.role != "admin":
+            raise PermissionDenied("Рабочие места меняет владелец.")
         if PROFILE_FIELDS & set(self.request.data) and self.request.user.role != "admin":
             raise PermissionDenied("Название, контакты и реквизиты меняет администратор")
         serializer.save()

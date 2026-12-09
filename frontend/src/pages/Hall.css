@@ -250,3 +250,9 @@
 .hall-scroll {
   max-height: 78vh;
 }
+
+.hall aside form.hall-line {
+  display: grid;
+  border-bottom: 1px solid #63503c;
+  padding-bottom: 14px;
+}

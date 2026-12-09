@@ -14,6 +14,7 @@ from catalog.models import Category
 from core.models import Organization, SiteSettings
 from core.tablet import verify_active_command
 from core.plans import RequiresStations
+from core.workplaces import ROLE_SCREEN, enabled as screen_enabled
 from core.tenancy import current_organization
 from inventory.services import return_order_item, write_off_order_item
 from users.models import User
@@ -58,10 +59,26 @@ from payments.services import (
 
 
 class TableViewSet(viewsets.ReadOnlyModelViewSet):
-    """Список столов для официанта. Управление — через админку."""
+    """Общий список активных столов. Создавать столы может владелец кафе."""
 
     serializer_class = TableSerializer
-    permission_classes = [IsAuthenticated]
+    def get_permissions(self):
+        return [IsAdminRole()] if self.action == "create" else [IsAuthenticated()]
+
+    @transaction.atomic
+    def create(self, request):
+        if SiteSettings.load().service_mode != SiteSettings.ServiceMode.HALL:
+            raise PermissionDenied("Столы доступны только в кафе с залом.")
+        form = self.get_serializer(data={"name": request.data.get("name")})
+        form.is_valid(raise_exception=True)
+        name = form.validated_data["name"]
+        org = Organization.objects.select_for_update().get(pk=current_organization().pk)
+        if Table.objects.filter(name__iexact=name).exists():
+            return Response({"detail": "Стол с таким названием уже есть."}, status=409)
+        last = Table.objects.order_by("-sort_order").first()
+        form.save(organization=org, sort_order=last.sort_order + 1 if last else 0)
+        return Response(form.data, status=201)
+
     def get_queryset(self):
         # get_queryset, а не queryset на классе: запрос с фильтром по
         # заведению вычислился бы один раз при импорте и обслуживал бы
@@ -103,7 +120,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             return [AllowAny()]
         if self.action == "sales":
             return [IsAdminRole()]
-        if self.action in ("create", "tablet_create", "tablet_payment", "payment_request", "payment_queue"):
+        if self.action in ("work_status", "create", "tablet_create", "tablet_payment", "payment_request", "payment_queue"):
             return [IsWaiterOrAdmin()]
         # Экраны кухни и бара — тариф «Зал»: на «Старте» станции не
         # работают с заказами, официант ведёт всё сам.
@@ -112,7 +129,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         if self.action == "drinks_status":
             return [IsBarOrAdmin(), RequiresStations()]
         if self.action == "item_status":
-            return [IsAuthenticated(), RequiresStations()]
+            return [IsAuthenticated()]
         if self.action == "guest":
             from core.plans import RequiresLoyalty
 
@@ -171,6 +188,32 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
+        if self.action == "work_status" and SiteSettings.load().service_mode != "counter":
+            raise PermissionDenied("В кафе используйте готовность позиций.")
+        if request.user.is_authenticated and request.user.role in (*ROLE_SCREEN, "admin"):
+            site = SiteSettings.load()
+            role = request.user.role
+            station = request.query_params.get("station")
+            if self.action in ("food_status", "drinks_status"):
+                station = "kitchen" if self.action == "food_status" else "bar"
+            if site.service_mode == "counter" and (
+                station in ("kitchen", "bar") or self.action == "item_status"
+                or role in ("cook", "bar")
+            ):
+                raise PermissionDenied("На стойке заказ готовят целиком.")
+            if site.service_mode == "hall":
+                if role in ROLE_SCREEN and not screen_enabled(site, ROLE_SCREEN[role]):
+                    raise PermissionDenied("Рабочее место выключено владельцем.")
+                if station in ("kitchen", "bar") and (
+                    not screen_enabled(site, station) or role != "admin" and ROLE_SCREEN[role] != station
+                ):
+                    raise PermissionDenied("Эта станция недоступна.")
+                if role == "admin" and "orders" not in site.workplaces and self.action in (
+                    "create", "tablet_create", "tablet_add_items", "add_items", "confirm", "close",
+                    "close_table", "prepaid", "serve", "tablet_payment", "payment_request", "payment_queue",
+                    "pay_terminal", "kassa_paid", "evotor_lan",
+                ):
+                    raise PermissionDenied("Касса выключена владельцем.")
         if request.method in ("GET", "HEAD", "OPTIONS") or not kwargs.get("pk"):
             return
         order = self.get_object()
@@ -230,6 +273,8 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         # Открытый заказ показываем всегда (готовый лежит в «Готов» до закрытия).
         if params.get("station") in ("kitchen", "bar"):
             st = params["station"]
+            if self.request.user.role not in ("admin", "cook", "bar", "waiter"):
+                raise PermissionDenied("Доступ только сотрудникам.")
             ready = "food_ready_at" if st == "kitchen" else "drinks_ready_at"
             board = (
                 Q(status=Order.Status.OPEN)
@@ -963,17 +1008,8 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
     def _valid_status(value):
         return value in {c for c, _ in Order.StationStatus.choices}
 
-    @staticmethod
-    def _counter_uses_stations():
-        organization = current_organization()
-        return (
-            organization.counter_stations_enabled
-            and SiteSettings.load().service_mode == SiteSettings.ServiceMode.COUNTER
-        )
-
-    def _bulk_station(self, request, station, order=None):
-        if order is None:
-            order = self.get_object()
+    def _bulk_station(self, request, station):
+        order = self.get_object()
         value = request.data.get("status")
         if not self._valid_status(value):
             return Response({"detail": "Неверный статус"}, status=status.HTTP_400_BAD_REQUEST)
@@ -990,11 +1026,10 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["patch"])
     @transaction.atomic
     def work_status(self, request, pk=None):
-        """Стойка готовит бар при включённых станциях, иначе весь заказ."""
+        """На стойке готовят весь заказ целиком."""
         expected = request.data.get("expected_status")
         value = request.data.get("status")
         order = self._lock_order(self.get_object().pk)
-        stations = self._counter_uses_stations()
         if expected is not None:
             if (expected, value) not in (("new", "in_progress"), ("in_progress", "ready")):
                 return Response({"detail": "Недопустимый переход статуса."}, status=400)
@@ -1003,15 +1038,11 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             ):
                 return Response({"detail": "Заказ уже закрыт или ждёт оплаты."}, status=409)
             items = list(order.items.all())
-            if stations:
-                items = [item for item in items if item.station == Category.Station.BAR]
             actual = Order.aggregate_status([item.status for item in items])
             if actual == value and all(item.status == value for item in items):
                 return Response(OrderSerializer(order).data)
             if actual != expected:
                 return Response({"detail": "Статус изменился. Обновите заказ."}, status=409)
-        if stations:
-            return self._bulk_station(request, Category.Station.BAR, order=order)
         if not self._valid_status(value):
             return Response({"detail": "Неверный статус"}, status=status.HTTP_400_BAD_REQUEST)
         items = list(order.items.all())
@@ -1047,11 +1078,11 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         if not item:
             return Response({"detail": "Позиция не найдена"}, status=status.HTTP_404_NOT_FOUND)
         role, st = request.user.role, item.station
-        allowed = (
-            role == User.Role.ADMIN
-            or (role == User.Role.COOK and st == Category.Station.KITCHEN)
-            or (role == User.Role.BAR and st == Category.Station.BAR)
-        )
+        site = SiteSettings.load()
+        if screen_enabled(site, st):
+            allowed = role == User.Role.ADMIN or ROLE_SCREEN.get(role) == st
+        else:
+            allowed = role in (User.Role.ADMIN, User.Role.WAITER) and "orders" in site.workplaces
         if not allowed:
             return Response(
                 {"detail": "Нет прав на эту позицию"}, status=status.HTTP_403_FORBIDDEN
@@ -1405,7 +1436,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         expected_payable = request.data.get("expected_payable")
         require_ready = simulated or request.data.get("require_ready") is True or expected_payable is not None
         items = list(order.items.all())
-        if (require_ready or order.payment_timing or self._counter_uses_stations()) and (
+        if (require_ready or order.payment_timing) and (
             (require_ready and not items) or any(item.status != Order.StationStatus.READY for item in items)
         ):
             return Response(

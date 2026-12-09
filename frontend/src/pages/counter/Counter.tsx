@@ -49,7 +49,6 @@ const COLUMNS: { key: Stage; label: string }[] = [
 export default function Counter() {
   const toast = useToast();
   const site = useSite();
-  const stations = site?.features?.includes("stations") === true;
   // Предоплата: заказы, ждущие денег, приезжают этой же доской —
   // отдельный поток разъехался бы с основным по времени опроса.
   // Гостю должно быть чем заплатить: онлайн или на кассе (см. prepay_required
@@ -529,7 +528,6 @@ export default function Counter() {
                               <span className="opts block">{it.options_text}</span>
                             )}
                           </span>
-                          {stations && it.status === "ready" && <span className="badge">Готово</span>}
                           </div>
                           {canEditItems(o) && <RemoveOrderItem order={o} item={it} onDone={itemCancelled} />}
                         </li>
@@ -681,22 +679,22 @@ export default function Counter() {
                           </button>
                         </>
                       ))}
-                    {(stations ? o.has_drinks && o.drinks_status === "new" : col.key === "new") && col.key !== "unpaid" && (
+                    {col.key === "new" && (
                       <button
                         className="btn sm block mt-2"
                         disabled={busy === o.id}
                         onClick={() => move(o, "in_progress")}
                       >
-                        {stations ? "Напитки в работу" : "Взять в работу"}
+                        Взять в работу
                       </button>
                     )}
-                    {(stations ? o.has_drinks && o.drinks_status === "in_progress" : col.key === "in_progress") && col.key !== "unpaid" && (
+                    {col.key === "in_progress" && (
                       <button
                         className="btn sm block mt-2"
                         disabled={busy === o.id}
                         onClick={() => move(o, "ready")}
                       >
-                        <Icon name="check" size={16} /> {stations ? "Напитки готовы" : "Готов"}
+                        <Icon name="check" size={16} /> Готов
                       </button>
                     )}
                     {col.key === "ready" && o.paid_at && o.fulfillment?.method !== "delivery" && (

@@ -1,8 +1,10 @@
 import Hall from "./pages/Hall";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { get } from "./api";
+import type { Site } from "./types";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { useAuth } from "./auth";
-import { useAppearance, useFeature, useSite } from "./site";
+import { useAppearance, useFeature, useSite, useUpdateSite, workplaceEnabled } from "./site";
 import Layout from "./components/Layout";
 import ExternalMenu from "./pages/client/ExternalMenu";
 import type { Cart } from "./cart";
@@ -73,9 +75,31 @@ export default function App() {
   const { theme } = useAppearance();
   // Формат заведения: в «стойке» нет столов и официанта — заказ собирает
   // и выдаёт один человек, поэтому у роли официанта другой экран.
-  const mode = useSite()?.service_mode;
+  const site = useSite();
+  const updateSite = useUpdateSite();
+  useEffect(() => {
+    if (!user || !["waiter", "cook", "bar"].includes(user.role)) return;
+    let active = true;
+    let timer: number;
+    async function refresh() {
+      try {
+        const next = await get<Site>("/site/");
+        if (active) updateSite(next);
+      } catch {
+        // Keep the last confirmed settings while offline.
+      } finally {
+        if (active) timer = window.setTimeout(refresh, 15000);
+      }
+    }
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [user?.id, user?.role, updateSite]);
+  const mode = site?.service_mode;
   const counter = mode === "counter";
-  const stations = useFeature("stations");
+  const disabled = counter ? <Navigate to="/shifts" replace /> : site ? <p className="muted">Рабочее место выключено. Обратитесь к владельцу заведения.</p> : null;
 
   // фирменный декор (штриховка, пальмы) — только в «Островной» теме
   const orbs = theme === "island" ? <PaperBackdrop /> : null;
@@ -112,7 +136,7 @@ export default function App() {
         {!user && <Route path="/menu" element={<Menu basket={cafeCart} />} />}
         {user?.role === "client" && <Route path="/client" element={<Menu basket={cafeCart} />} />}
         {user?.role === "waiter" && (
-          <Route path="/waiter" element={counter ? <Counter /> : <Waiter />} />
+          <Route path="/waiter" element={workplaceEnabled(site, "orders") ? (counter ? <Counter /> : <Waiter />) : disabled} />
         )}
         {(user?.role === "admin" || user?.role === "waiter") && (
           <Route path="/delivery-shift" element={<LiveDelivery />} />
@@ -123,26 +147,13 @@ export default function App() {
         {user?.role === "cook" && (
           <Route
             path="/kitchen"
-            element={
-              counter && !stations ? (
-                <Navigate to="/shifts" replace />
-              ) : (
-                <Gated feature="stations" what="Экран кухни" need="Зал"><Kitchen /></Gated>
-              )
-            }
+            element={workplaceEnabled(site, "kitchen") ? <Kitchen /> : disabled}
           />
         )}
-        {/* На стойке без экранов станций личные аккаунты открывают смены. */}
         {user?.role === "bar" && (
           <Route
             path="/bar"
-            element={
-              counter && !stations ? (
-                <Navigate to="/shifts" replace />
-              ) : (
-                <Gated feature="stations" what="Экран бара" need="Зал"><Bar /></Gated>
-              )
-            }
+            element={workplaceEnabled(site, "bar") ? <Bar /> : disabled}
           />
         )}
         {/* склад ведёт кладовщик, но владельцу он нужен не меньше:
