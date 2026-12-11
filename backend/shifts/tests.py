@@ -428,6 +428,25 @@ class PerformerTests(APITestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(Order.objects.get(pk=order.id).performer, self.boris)
 
+    def test_evotor_cashier_lists_and_assigns_performer(self):
+        order_id = self.order().data["id"]
+        self.org.domain = "demo.padacha.ru"
+        self.org.save(update_fields=["domain"])
+        self.client.force_authenticate(user=None)
+        host = {"HTTP_HOST": self.org.domain}
+        with self.settings(ALLOWED_HOSTS=["demo.padacha.ru", "testserver"]):
+            login = self.client.post("/api/auth/token/", {"username": "anna", "password": "demo12345"},
+                                     format="json", **host)
+            self.client.credentials(HTTP_AUTHORIZATION="Bearer evotor-proxy",
+                                    HTTP_X_PADACHA_CASHIER_TOKEN=login.data["access"])
+            performers = self.client.get("/api/shifts/performers/", **host)
+            self.assertEqual(performers.status_code, 200)
+            self.assertIn(self.boris.id, [row["id"] for row in performers.data])
+            response = self.client.post(f"/api/orders/{order_id}/performer/",
+                                        {"performer": self.boris.id}, format="json", **host)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(Order.objects.get(pk=order_id).performer, self.boris)
+
     def test_mark_can_be_removed(self):
         """Ошиблись кнопкой — снять отметку можно, поле необязательное."""
         order_id = self.order(performer=self.boris.id).data["id"]

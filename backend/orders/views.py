@@ -609,7 +609,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response({"payment_url": url})
 
-    @action(detail=True, methods=["patch"])
+    @action(detail=True, methods=["patch", "post"])
     def performer(self, request, pk=None):
         """Кто выполнил заказ — выбор из тех, кто сегодня в смене.
 

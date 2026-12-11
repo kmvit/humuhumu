@@ -3,7 +3,7 @@ import re
 
 
 _CASHIER_ROUTE = re.compile(
-    r"/api/(?:users/me|site|products|orders(?:/tablet-create|/[0-9]+(?:/work_status|/close)?)?"
+    r"/api/(?:users/me|site|products|shifts/performers|orders(?:/tablet-create|/[0-9]+(?:/work_status|/close|/performer)?)?"
     r"|evotor-cloud/admin/order(?:-status)?)/"
 )
 
