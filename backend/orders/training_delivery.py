@@ -102,3 +102,20 @@ class TrainingDetail(APIView):
             order.state = step[1]
             order.save(update_fields=["state"])
         return Response(board_row(order))
+
+
+class CounterTrainingDetail(TrainingDetail):
+    """The terminal transport supports numeric order paths. Zero is reserved for training."""
+    http_method_names = ["get", "patch", "options"]
+
+    def training_pk(self, request):
+        value = request.query_params.get("training_id", "")
+        if not value.isascii() or not value.isdecimal() or len(value) > 18 or int(value) < 1:
+            raise Http404
+        return int(value)
+
+    def get(self, request):
+        return super().get(request, self.training_pk(request))
+
+    def patch(self, request):
+        return super().post(request, self.training_pk(request))

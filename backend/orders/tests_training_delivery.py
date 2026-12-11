@@ -32,6 +32,9 @@ class TrainingDeliveryTests(APITestCase):
         self.assertIn(self.client.get(detail).status_code, (401, 403))
         self.client.force_authenticate(User.objects.create_user(username="staff", role=User.Role.WAITER))
         self.assertEqual(self.client.post(detail, {"action": "accept"}).status_code, 409)
+        terminal = f"/api/orders/0/work_status/?training_id={record.pk}"
+        self.assertEqual(self.client.get(f"/api/orders/0/?training_id={record.pk}").data["id"], -record.pk)
+        self.assertEqual(self.client.patch(terminal, {"action": "start"}, format="json").data["training_state"], "preparing")
         for action in ("start", "ready", "calculate", "calculate", "accept"):
             result = self.client.post(detail, {"action": action}, format="json")
             self.assertEqual(result.status_code, 200, result.data)
