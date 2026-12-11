@@ -124,7 +124,8 @@ def record_refund(event):
         if old.order_id != order.pk or old.kassa_meta.get('event') != event:
             raise ValidationError('Реквизиты сохранённого возврата отличаются.')
         return {'order_id': order.pk, 'refund_id': old.pk}
-    if original.status != Payment.Status.SUCCEEDED or order.bonus_spent:
+    spent = Decimal(transfer.payload.get('bonus_spent', 0))
+    if original.status != Payment.Status.SUCCEEDED or (order.bonus_spent or 0) != spent:
         raise ValidationError('Исходная оплата требует сверки.')
     if event.get('method') not in ('cash', 'card') or event.get('method') != original.method or str(event.get('discount')) not in ('0', '0.0', '0.00'):
         raise ValidationError('Способ оплаты или скидка возврата требуют сверки.')
@@ -134,27 +135,49 @@ def record_refund(event):
         raise ValidationError('Нет позиций возврата.')
     items = list(order.items.all())
     expected = defaultdict(Decimal)
-    actual = defaultdict(Decimal)
     for row in transfer.payload['positions']:
         expected[(row['name'], Decimal(row['price']))] += Decimal(row['quantity'])
-    for item in items:
-        actual[item_key(item)] += item.quantity
-    if expected != actual or Decimal(transfer.payload['total']) != original.amount:
+    if Decimal(transfer.payload['total']) != original.amount:
         raise ValidationError('Заказ изменился после оплаты. Нужна сверка возврата.')
+    if spent:
+        from .evotor_cloud_bonus import discounted_refund_map
+        owners = discounted_refund_map(items, transfer.payload)
+    else:
+        actual = defaultdict(Decimal)
+        owners = {}
+        for item in items:
+            key = item_key(item)
+            actual[key] += item.quantity
+            owners[key] = None if key in owners else item.pk
+        if expected != actual:
+            raise ValidationError('Заказ изменился после оплаты. Нужна сверка возврата.')
     quantities = defaultdict(Decimal)
+    fiscal_quantities = defaultdict(Decimal)
     total = Decimal(0)
     for row in rows:
         if not isinstance(row, dict):
             raise ValidationError('Некорректная позиция возврата.')
         price, qty = number(row.get('price')), number(row.get('quantity'), 3)
-        matches = [i for i in items if item_key(i) == (row.get('name'), price)]
-        if len(matches) != 1:
+        if not isinstance(row.get('name'), str):
+            raise ValidationError('Некорректное название позиции возврата.')
+        key = row['name'], price
+        item_id = owners.get(key)
+        if item_id is None:
             raise ValidationError('Позиция возврата не сопоставлена однозначно с заказом. Нужна сверка.')
-        quantities[matches[0].pk] += qty
+        quantities[item_id] += qty
+        fiscal_quantities[key] += qty
         total += price * qty
     if total != amount:
         raise ValidationError('Сумма возврата не совпадает с возвращёнными позициями.')
     prior = list(refunds_for(order))
+    if spent:
+        # A discounted order item may span two unit prices. Each fiscal row,
+        # including its previously returned quantity, has its own ceiling.
+        for refund in prior:
+            for row in refund.kassa_meta['event']['positions']:
+                fiscal_quantities[row['name'], Decimal(str(row['price']))] += Decimal(str(row['quantity']))
+        if any(qty > expected[key] for key, qty in fiscal_quantities.items()):
+            raise ValidationError('Количество возвратов по этой цене превышает количество в чеке.')
     if Payment.objects.filter(order=order, purpose=Payment.Purpose.REFUND).exclude(pk__in=[p.pk for p in prior]).exists():
         raise ValidationError('По заказу есть другой возврат. Нужна сверка.')
     cumulative = amount + sum((p.amount for p in prior), Decimal(0))
@@ -172,6 +195,10 @@ def record_refund(event):
     reconcile_stock(order, original)
     reconcile_bonuses(order, original, cumulative)
     if cumulative == original.amount:
+        if spent:
+            from loyalty.services import return_for_order
+            if return_for_order(order, refund=True) is None:
+                raise ValidationError('Не найдена бонусная карта для полного возврата баллов.')
         original.status = Payment.Status.REFUNDED
         original.save(update_fields=['status', 'updated_at'])
         order.status = Order.Status.REFUNDED

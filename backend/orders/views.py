@@ -36,7 +36,7 @@ from .services import (
     create_request,
     resolve_performer,
 )
-from payments.evotor_cloud_orders import EvotorOrderMixin, cloud_transfers
+from payments.evotor_cloud_orders import EvotorOrderMixin, accepts_loyalty_guest, cloud_bonus_enabled, cloud_transfers
 from payments.models import Payment
 from payments import tablet_simulator
 from payments.services import (
@@ -748,11 +748,15 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         # Бонусы уменьшают сумму к оплате, поэтому списывать их можно
         # только ДО того, как деньги получены: у предоплаченного заказа
         # платёж уже на полную сумму, и списание разошлось бы с кассой.
-        if order.status not in (Order.Status.OPEN, Order.Status.UNPAID) or order.paid_at:
+        if order.paid_at or not accepts_loyalty_guest(order, site):
             return Response(
                 {"detail": "Бонусы списываются до оплаты заказа"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if "expected_bonus_spent" in request.data:
+            expected = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal(0))
+            if expected.run_validation(request.data["expected_bonus_spent"]) != order.bonus_spent:
+                return Response({"detail": "Бонусы в заказе изменились. Обновите заказ."}, status=409)
         # Заказ уже на кассе с прежней суммой. Сотрудник может пересчитать:
         # снимаем с кассы, списываем и отправляем заново (ниже). Гостю в
         # приложении — нет: он не видит, что происходит у окна.
@@ -861,6 +865,9 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
                 except PaymentError:
                     resent = False  # остаётся в «Ждут оплаты», кнопка «На кассу»
         if error:
+            if not on_kassa and cloud_bonus_enabled(site):
+                # The guest attachment and the failed fiscal discount are one cashier action.
+                transaction.set_rollback(True)
             return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
         order = self.get_queryset().get(pk=order.pk)
         member.refresh_from_db()

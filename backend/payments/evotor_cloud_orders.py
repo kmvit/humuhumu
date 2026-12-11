@@ -7,6 +7,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.generics import get_object_or_404
 
 from core.models import SiteSettings
+from core.demo_access import DEMO_HOST
 from orders.models import Order
 
 from .models import EvotorLanTransfer, Payment
@@ -36,6 +37,36 @@ def reserve(order, site):
 
 def cloud_transfers():
     return EvotorLanTransfer.objects.filter(payload__transport="cloud_demo")
+
+
+def cloud_bonus_enabled(site=None):
+    site = site or SiteSettings.load()
+    return (site.kassa == SiteSettings.Kassa.EVOTOR and site.service_mode == SiteSettings.ServiceMode.COUNTER
+            and site.organization.domain.lower() == DEMO_HOST)
+
+
+def accepts_loyalty_guest(order, site=None):
+    if order.status in (Order.Status.OPEN, Order.Status.UNPAID):
+        return True
+    if order.status != Order.Status.AWAITING or order.paid_at or not cloud_bonus_enabled(site):
+        return False
+    return cloud_transfers().filter(order=order, payload__lifecycle=True, payload__payment_timing="before").exclude(
+        payload__has_key="positions"
+    ).exists()
+
+
+def validate_cloud_redemption(order, site):
+    """Validate the projected receipt under the same order lock as receipt preparation."""
+    if not cloud_bonus_enabled(site):
+        return
+    transfer = cloud_transfers().filter(order=order).first()
+    if not transfer or not transfer.payload.get("lifecycle"):
+        raise ValidationError("Эта касса не поддерживает чек со списанием бонусов.")
+    if "positions" in transfer.payload:
+        raise ValidationError("Чек уже передан на Эвотор. Обновите заказ.")
+    from .evotor_lan import snapshot
+    # Tax is selected by the queue when preparing the receipt; it does not affect price allocation.
+    snapshot(order, "NO_VAT", allow_awaiting=True, allow_cloud_bonus=True)
 
 
 class EvotorOrderMixin:

@@ -223,6 +223,22 @@ class CrossTenantAuthTests(TestCase):
         self.assertEqual(res.json(), [])
         del product
 
+    def test_cashier_refund_retains_tenant_and_role_checks(self):
+        self.b.domain = "demo.padacha.ru"
+        self.b.save(update_fields=["domain"])
+        foreign = self._token(self.a.domain).json()["access"]
+        headers = {"HTTP_AUTHORIZATION": "Bearer evotor-proxy", "HTTP_X_PADACHA_CASHIER_TOKEN": foreign}
+        path = "/api/orders/1/refund/"
+        self.assertEqual(self.client.post(path, HTTP_HOST=self.b.domain, **headers).status_code, 401)
+        self.assertEqual(self.client.post(path, HTTP_HOST=self.a.domain, **headers).status_code, 401)
+
+        with organization_context(self.b):
+            user = User.objects.create_user("cook", password="demo-cook-pass", role=User.Role.COOK)
+        login = self.client.post("/api/auth/token/", {"username": user.username, "password": "demo-cook-pass"},
+                                 format="json", HTTP_HOST=self.b.domain)
+        headers["HTTP_X_PADACHA_CASHIER_TOKEN"] = login.json()["access"]
+        self.assertEqual(self.client.post(path, HTTP_HOST=self.b.domain, **headers).status_code, 403)
+
 
 class ImportInstanceTests(TestCase):
     """Переезд отдельной установки в общую.

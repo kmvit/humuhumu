@@ -7,18 +7,19 @@ from .models import EvotorLanTransfer, Payment
 from orders.models import Order
 
 
-def snapshot(order, tax, allow_awaiting=False):
+def snapshot(order, tax, allow_awaiting=False, *, allow_cloud_bonus=False):
     if tax not in ("NO_VAT", "VAT_0", "VAT_10"):
         raise ValidationError("Выберите ставку НДС для пробного чека: без НДС, 0% или 10%.")
     if order.status not in ((Order.Status.OPEN, Order.Status.UNPAID, Order.Status.AWAITING) if allow_awaiting else (Order.Status.OPEN, Order.Status.UNPAID)) or order.paid_at:
         raise ValidationError("Можно передать только неоплаченный открытый заказ.")
     if Payment.objects.filter(order=order, status=Payment.Status.PENDING).exists():
         raise ValidationError("По заказу уже ожидается другая оплата. Завершите её перед передачей.")
-    if order.bonus_spent:
+    if order.bonus_spent and not allow_cloud_bonus:
         raise ValidationError("Передача заказа со списанием бонусов пока не поддерживается.")
     positions = []
     total = Decimal("0")
-    for item in order.items.select_related("variant__product").prefetch_related("modifiers"):
+    items = list(order.items.select_related("variant__product").prefetch_related("modifiers"))
+    for item in items:
         price = item.unit_price + item.modifiers_total
         if price <= 0 or item.quantity < 1:
             raise ValidationError("В пробном чеке нужны позиции с положительной ценой и количеством.")
@@ -29,7 +30,12 @@ def snapshot(order, tax, allow_awaiting=False):
         total += price * item.quantity
     if not positions or len(positions) > 100 or total != order.total:
         raise ValidationError("Проверьте позиции и итог заказа перед передачей.")
-    return dict(order_id=order.pk, positions=positions, total=str(total), draft_only=True)
+    payload = dict(order_id=order.pk, positions=positions, total=str(total), draft_only=True)
+    if order.bonus_spent:
+        from .evotor_cloud_bonus import discount_positions
+        payload.update(positions=discount_positions(items, positions, total, order.bonus_spent),
+                       total=str(total - order.bonus_spent), bonus_spent=str(int(order.bonus_spent)))
+    return payload
 
 
 @transaction.atomic
@@ -130,8 +136,10 @@ def record_paid(transfer, order, result, user, allow_payment):
     if transfer.result.get("status") not in (None, "receipt_opened"):
         raise ValidationError("Эта передача требует ручной проверки.")
     # Recheck the live order, not the tablet's cached card. Never overwrite another payment.
-    current = snapshot(order, transfer.payload["positions"][0]["tax"], allow_awaiting=transfer.payload.get("lifecycle") is True)
-    if any(current[k] != transfer.payload[k] for k in current):
+    discounted = transfer.payload.get("transport") == "cloud_demo" and "bonus_spent" in transfer.payload
+    current = snapshot(order, transfer.payload["positions"][0]["tax"], allow_awaiting=transfer.payload.get("lifecycle") is True,
+                       allow_cloud_bonus=discounted)
+    if current.get("bonus_spent") != transfer.payload.get("bonus_spent") or any(current[k] != transfer.payload.get(k) for k in current):
         raise ValidationError("Заказ изменён после передачи: оплату нужно сверить вручную.")
     external_id = f"evotor:{device_id}:{receipt_uuid}"
     if Payment.objects.filter(external_id=external_id).exists():

@@ -3,8 +3,11 @@ import re
 
 
 _CASHIER_ROUTE = re.compile(
-    r"/api/(?:users/me|site|products|shifts/performers|orders(?:/tablet-create|/[0-9]+(?:/work_status|/close|/performer)?)?"
-    r"|evotor-cloud/admin/order(?:-status)?)/"
+    r"/api/(?:users/me|site|products|shifts/performers|loyalty/(?:lookup|enroll)"
+    r"|fulfillment/yandex/[0-9]+"
+    r"|orders(?:/tablet-create|/[0-9]+(?:/(?:work_status|close|performer|guest|bonus"
+    r"|tablet-add-items|remove_item|cancel|refund))?)?"
+    r"|evotor-cloud/admin/(?:order(?:-status)?|status))/"
 )
 
 

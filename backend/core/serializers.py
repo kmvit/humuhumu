@@ -51,6 +51,7 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
     evotor_lan_payment = serializers.SerializerMethodField()
     evotor_lan = serializers.SerializerMethodField()
     evotor_cloud = serializers.SerializerMethodField()
+    evotor_bonus_redemption = serializers.SerializerMethodField()
     kassa_payment = serializers.SerializerMethodField()
     counter_register_required = serializers.SerializerMethodField()
     tablet_payment_simulator = serializers.SerializerMethodField()
@@ -121,6 +122,10 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
     def get_evotor_cloud(self, obj) -> bool:
         return obj.kassa == SiteSettings.Kassa.EVOTOR
 
+    def get_evotor_bonus_redemption(self, obj) -> bool:
+        from payments.evotor_cloud_orders import cloud_bonus_enabled
+        return cloud_bonus_enabled(obj)
+
     def get_kassa_payment(self, obj) -> bool:
         from payments.providers import kassa_available
 
@@ -184,6 +189,7 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
             "evotor_lan",
             "evotor_lan_payment",
             "evotor_cloud",
+            "evotor_bonus_redemption",
             # Ждёт ли заказ гостя оплаты, прежде чем уйти на кухню.
             # Гостю это видно и так по статусу его заказа, а владельцу
             # нужен выключатель в панели.

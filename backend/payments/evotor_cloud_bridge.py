@@ -97,7 +97,11 @@ def bridge(request, action):
         lifecycle = bool(transfer and transfer.payload.get('lifecycle'))
         if lifecycle and transfer.payload.get('payment_timing') == 'after' and not order.is_ready:
             raise ValidationError('Сначала приготовьте заказ и отметьте «Готов».')
-        payload = snapshot(order, request.data.get('tax'), allow_awaiting=lifecycle)
+        allow_bonus = False
+        if order.bonus_spent:
+            from .evotor_cloud_orders import cloud_bonus_enabled
+            allow_bonus = bool(transfer and transfer.payload.get('bonus_spent')) or cloud_bonus_enabled()
+        payload = snapshot(order, request.data.get('tax'), allow_awaiting=lifecycle, allow_cloud_bonus=allow_bonus)
         try:
             device_id = str(UUID(str(request.data.get('device_id'))))
         except ValueError:

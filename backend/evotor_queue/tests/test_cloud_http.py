@@ -109,6 +109,13 @@ class StaffPermissionsHttpTests(HttpTests):
         with patch.object(server, 'bridge', side_effect=[identity, {'id': None}]) as upstream:
             self.assertEqual(self.post('admin/order-status', {'order_id': 42}, headers)[0], 200)
             self.assertEqual([call.args[2] for call in upstream.call_args_list], ['Bearer staff.test.jwt'] * 2)
+        with patch.object(server, 'bridge', return_value=identity) as upstream, patch.object(
+            server.QUEUE, 'transact', return_value={'connected': False, 'commands': [], 'refunds': []}
+        ):
+            status, panel = self.post('admin/status', {}, headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(panel['devices'], [])
+            self.assertEqual(upstream.call_args.args[2], 'Bearer staff.test.jwt')
 
     def test_waiter_can_send_and_view_but_cannot_manage_devices_or_tax(self):
         class Result:

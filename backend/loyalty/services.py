@@ -211,7 +211,9 @@ def attach_guest(order, member: LoyaltyMember) -> BonusTransaction | None:
     order = Order.objects.select_for_update().get(pk=order.pk)
     # Только до выдачи: иначе сотрудник мог бы вписывать свой номер в
     # чужие закрытые чеки и собирать за них бонусы.
-    if order.status not in (Order.Status.OPEN, Order.Status.UNPAID):
+    from payments.evotor_cloud_orders import accepts_loyalty_guest
+
+    if not accepts_loyalty_guest(order):
         raise LoyaltyError("Гостя можно указать только до закрытия заказа")
     if order.client_id == member.user_id:
         return None
@@ -266,6 +268,14 @@ def redeem(member_id: int, amount: Decimal, order) -> BonusTransaction:
             f"К списанию доступно не больше {_whole(room)} бонусов — "
             f"хотя бы {MIN_CASH} ₽ гость платит деньгами"
         )
+    from payments.evotor_cloud_orders import validate_cloud_redemption
+    from rest_framework.exceptions import ValidationError
+
+    order.bonus_spent = Decimal(order.bonus_spent) + amount
+    try:
+        validate_cloud_redemption(order, site)
+    except ValidationError as exc:
+        raise LoyaltyError(str(exc.detail[0])) from exc
     txn = _apply(
         member,
         type_=BonusTransaction.Type.REDEEM,
@@ -273,7 +283,6 @@ def redeem(member_id: int, amount: Decimal, order) -> BonusTransaction:
         order=order,
         comment=f"Оплата заказа №{order.pk}",
     )
-    order.bonus_spent = Decimal(order.bonus_spent) + amount
     order.save(update_fields=["bonus_spent"])
     caller.bonus_spent = order.bonus_spent  # вызывающий держит свою копию
     return txn
