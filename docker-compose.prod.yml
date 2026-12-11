@@ -73,8 +73,10 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-}
     command: python -m evotor_queue.cloud_probe_server
     user: "${EVOTOR_QUEUE_UID:-10001}:${EVOTOR_QUEUE_GID:-10001}"
+    env_file:
+      - path: ${EVOTOR_QUEUE_ENV_FILE:-/opt/padacha-evotor-probe/bridge.env}
+        required: false
     environment:
-      EVOTOR_CLOUD_BRIDGE_SECRET: ${EVOTOR_CLOUD_BRIDGE_SECRET:-}
       EVOTOR_QUEUE_LISTEN_HOST: 0.0.0.0
       EVOTOR_QUEUE_STATE_DIRECTORY: /var/lib/evotor-queue
     ports:
