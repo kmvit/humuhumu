@@ -2,6 +2,7 @@
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib import admin
+from orders.training_delivery import TrainingCheckout, TrainingDetail
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
@@ -105,6 +106,8 @@ api_patterns = [
     path("fulfillment/quote/", FulfillmentQuoteView.as_view(), name="fulfillment-quote"),
     path("fulfillment/checkout/", LiveCheckoutView.as_view(), name="fulfillment-checkout"),
     path("fulfillment/live/", LiveDeliveryQueueView.as_view(), name="fulfillment-live"),
+    path("fulfillment/training/", TrainingCheckout.as_view()),
+    path("fulfillment/training/<int:pk>/", TrainingDetail.as_view()),
     path("fulfillment/yandex/", YandexCredentialsView.as_view(), name="fulfillment-yandex"),
     path("fulfillment/yandex/<int:order_id>/", YandexDispatchView.as_view(), name="fulfillment-yandex-dispatch"),
     path("fulfillment/courier-demo/", CourierDemoView.as_view(), name="courier-demo"),

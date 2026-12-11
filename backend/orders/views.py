@@ -329,7 +329,11 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         # деньги: возврат через кассу доводится тем же опросом.
         if request.query_params.get("status") in (Order.Status.OPEN, Order.Status.PAID):
             settle_waiting_kassa()
-        return super().list(request, *args, **kwargs)
+        response = super().list(request, *args, **kwargs)
+        if request.query_params.get("with_training") == "1" and request.query_params.get("status") == "open":
+            from .training_delivery import training_rows
+            response.data.extend(training_rows(request))
+        return response
 
     def get_serializer_class(self):
         if self.action == "create":

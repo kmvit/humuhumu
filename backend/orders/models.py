@@ -504,3 +504,13 @@ class HallPlan(TenantModel):
         constraints = [
             models.UniqueConstraint(fields=["organization"], name="one_hall_plan_per_venue"),
         ]
+
+
+class TrainingDelivery(TenantModel):
+    """Учебная очередь: отдельна от заказов, платежей и заявок перевозчика."""
+
+    request_id = models.UUIDField(unique=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    state = models.CharField(max_length=16, default="new")
+    items = models.JSONField()
+    total = models.DecimalField(max_digits=14, decimal_places=2)

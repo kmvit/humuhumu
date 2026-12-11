@@ -131,6 +131,27 @@ export function ExternalOrder({ basket, products, termsState, open, conditionsOn
 
   const [checkoutError, setCheckoutError] = useState("");
 
+  const [trainingNumber, setTrainingNumber] = useState("");
+  const [trainingError, setTrainingError] = useState("");
+  async function placeTraining() {
+    if (placing) return;
+    const items = toPayload(cart);
+    const payload = JSON.stringify(items);
+    if (attempt.current?.payload !== payload) attempt.current = { payload, id: crypto.randomUUID() };
+    setPlacing(true);
+    setTrainingError("");
+    try {
+      const receipt = await post<{ number: string }>("/fulfillment/training/", { request_id: attempt.current.id, items });
+      setTrainingNumber(receipt.number);
+      attempt.current = null;
+      setCart({});
+    } catch (error) {
+      setTrainingError(error instanceof ApiError ? error.message : "Не удалось оформить учебный заказ.");
+    } finally {
+      setPlacing(false);
+    }
+  }
+
   async function placeLive(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!quote || Number(quote.remaining) > 0 || !methodTerms?.live_checkout || placing) return;
@@ -165,7 +186,7 @@ export function ExternalOrder({ basket, products, termsState, open, conditionsOn
   }
 
   if (!open) return null;
-  const close = () => { if (!placing) onClose(); };
+  const close = () => { if (!placing) { setTrainingNumber(""); setTrainingError(""); onClose(); } };
   const outsideZone = current?.code === "outside_delivery_area";
   const canPickup = !!terms?.pickup.enabled && !terms.pickup.message;
   const pending = canQuote && !current;
@@ -252,7 +273,8 @@ export function ExternalOrder({ basket, products, termsState, open, conditionsOn
           </section>
         )}
 
-        {!conditionsOnly && rows.length === 0 && <p className="muted m-0">Добавьте блюда из меню.</p>}
+        {!conditionsOnly && trainingNumber && <strong role="status">Учебный заказ №{trainingNumber} передан на стойку.</strong>}
+        {!conditionsOnly && !trainingNumber && rows.length === 0 && <p className="muted m-0">Добавьте блюда из меню.</p>}
         {!conditionsOnly && rows.length > 0 && (
           <>
             <ul className="order-cart-items list">
@@ -291,6 +313,14 @@ export function ExternalOrder({ basket, products, termsState, open, conditionsOn
                 <p className="error m-0">Добавьте ещё {rubles(quote.remaining)} для доставки.</p>
               )}
             </div>
+            {window.location.hostname === "demo.padacha.ru" && (
+              <section className="stack">
+                <strong>Учебная доставка</strong>
+                <span>Учебная улица, 1 · Без оплаты и вызова курьера</span>
+                <button type="button" className="btn" disabled={placing} onClick={placeTraining}>Оформить учебный заказ</button>
+                {trainingError && <p role="alert">{trainingError}</p>}
+              </section>
+            )}
             {quote && methodTerms?.live_checkout ? (
               <form className="stack" onSubmit={placeLive}>
                 <fieldset disabled={placing} className="order-contact-fields stack">
