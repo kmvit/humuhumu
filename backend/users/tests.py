@@ -4,8 +4,11 @@
 доступ поддержки, не остался без администратора и не удалил человека
 вместе с его историей смен.
 """
+from django.test import RequestFactory, override_settings
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
 
+from .auth import OrganizationJWTAuthentication
 from .models import User
 
 
@@ -177,3 +180,21 @@ class LoginMessageTests(APITestCase):
             "/api/auth/token/", {"username": "никто", "password": "demo12345"}, format="json"
         )
         self.assertEqual(res.data["detail"], "Неверный логин или пароль")
+
+
+class EvotorCashierAuthenticationTests(APITestCase):
+    @override_settings(ALLOWED_HOSTS=[".padacha.ru"])
+    def test_staff_jwt_survives_proxy_authorization_only_on_demo_cashier_routes(self):
+        user = User.objects.create_user("test-cashier", role=User.Role.WAITER)
+        token = str(RefreshToken.for_user(user).access_token)
+        auth = OrganizationJWTAuthentication()
+        factory = RequestFactory()
+        headers = {
+            "HTTP_AUTHORIZATION": "Bearer evotor-proxy",
+            "HTTP_X_PADACHA_CASHIER_TOKEN": token,
+        }
+        request = factory.get("/api/users/me/", HTTP_HOST="demo.padacha.ru", **headers)
+        self.assertEqual(auth.authenticate(request)[0], user)
+        for host, path in (("other.padacha.ru", "/api/users/me/"), ("demo.padacha.ru", "/api/staff/")):
+            request = factory.get(path, HTTP_HOST=host, **headers)
+            self.assertEqual(auth.get_header(request), b"Bearer evotor-proxy")

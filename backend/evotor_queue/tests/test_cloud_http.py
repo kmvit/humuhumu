@@ -102,6 +102,14 @@ class VenueSettingsHttpTests(HttpTests):
             bridge.assert_not_called()
 
 class StaffPermissionsHttpTests(HttpTests):
+    def test_demo_order_status_preserves_staff_token_supplied_alongside_proxy_token(self):
+        identity = {'role': 'waiter', 'venue_id': 'demo.padacha.ru',
+                    'venue_host': 'demo.padacha.ru', 'venue_name': 'Demo'}
+        headers = {'Authorization': 'Bearer evotor-proxy', 'X-Padacha-Cashier-Token': 'staff.test.jwt'}
+        with patch.object(server, 'bridge', side_effect=[identity, {'id': None}]) as upstream:
+            self.assertEqual(self.post('admin/order-status', {'order_id': 42}, headers)[0], 200)
+            self.assertEqual([call.args[2] for call in upstream.call_args_list], ['Bearer staff.test.jwt'] * 2)
+
     def test_waiter_can_send_and_view_but_cannot_manage_devices_or_tax(self):
         class Result:
             def __enter__(self): return self

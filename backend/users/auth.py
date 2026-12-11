@@ -16,6 +16,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import AuthenticationFailed
 
 from core.tenancy import current_organization_or_none
+from evotor_queue.cashier_auth import cashier_authorization
 
 from .models import User
 
@@ -71,6 +72,13 @@ class OrganizationJWTAuthentication(JWTAuthentication):
     API соседнего. Токены не «протухают» при этом: просто не действуют не
     на своём домене.
     """
+
+    def get_header(self, request):
+        if "X-Padacha-Cashier-Token" in request.headers:
+            cashier = cashier_authorization(request.get_host(), request.path_info, request.headers)
+            if cashier:
+                return cashier.encode("ascii")
+        return super().get_header(request)
 
     def get_user(self, validated_token):
         user = super().get_user(validated_token)

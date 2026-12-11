@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from .cashier_auth import cashier_authorization
 from .cloud_queue import Queue, QueueError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import UUID
@@ -97,8 +98,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def staff_authorization(self):
+        return cashier_authorization(self.headers.get('Host', ''), self.path, self.headers) or self.headers.get('Authorization', '')
+
     def require_admin(self, allow_waiter=False):
-        auth = self.headers.get('Authorization', '')
+        auth = self.staff_authorization()
         if not auth.startswith('Bearer ') or len(auth) > 8192:
             raise QueueError(401, 'Войдите владельцем заведения')
         identity = bridge('identity', {}, auth, host=self.headers.get('Host', '').lower())
@@ -135,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise QueueError(409, 'Порядок оплаты задаётся в общих настройках заведения. Обновите страницу.')
                     body['payment_timing'] = timing
                 if action in ('admin/order', 'admin/order-status'):
-                    auth = self.headers.get('Authorization', '')
+                    auth = self.staff_authorization()
                     if action == 'admin/order':
                         # Only a server-generated immutable snapshot can enter this queue.
                         settings = QUEUE.transact('internal/order-settings', {}, venue=venue)
