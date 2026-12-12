@@ -4,6 +4,8 @@ from io import BytesIO
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import models
+from django.core.validators import RegexValidator
+from django.core.exceptions import ValidationError
 
 from core.tenancy import TenantModel, tenant_upload_to
 from PIL import Image
@@ -131,6 +133,30 @@ class ProductVariant(TenantModel):
         related_name="variants",
         verbose_name="Товар",
     )
+    water_gtin = models.CharField("GTIN маркированной воды", max_length=14, blank=True, default="", db_default="", validators=[RegexValidator(r"\A[0-9]{14}\Z", "Введите 14 цифр GTIN.")])
+    class Marking(models.TextChoices):
+        WATER = "WATER_MARKED", "Упакованная вода"
+        DAIRY = "DAIRY_MARKED", "Молочная продукция"
+        JUICE = "JUICE_MARKED", "Безалкогольные напитки"
+
+    marking_type = models.CharField("Группа маркировки", max_length=20, choices=Marking.choices,
+                                    blank=True, default="", db_default="")
+    gtin = models.CharField("GTIN упаковки", max_length=14, default="", db_default="", blank=True,
+                            validators=[RegexValidator(r"\A[0-9]{14}\Z", "Введите 14 цифр GTIN.")])
+
+    def clean(self):
+        super().clean()
+        if bool(self.gtin) != bool(self.marking_type):
+            raise ValidationError("Заполните группу маркировки и GTIN вместе.")
+        if self.water_gtin and self.gtin and (self.marking_type != self.Marking.WATER or self.gtin != self.water_gtin):
+            raise ValidationError("Проверьте соответствие GTIN воды и группы маркировки.")
+
+    @property
+    def marking(self):
+        if self.gtin or self.marking_type:
+            return self.marking_type, self.gtin
+        return (self.Marking.WATER, self.water_gtin) if self.water_gtin else ("", "")
+
     #: «0,33 л», «большая» — пусто у единственного варианта
     label = models.CharField("Вариант", max_length=40, blank=True)
     price = models.DecimalField("Цена, ₽", max_digits=10, decimal_places=2)

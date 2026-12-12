@@ -25,9 +25,12 @@ def reserve(order, site):
     timing = venue_policy(site)
     if not timing or site.service_mode != SiteSettings.ServiceMode.COUNTER:
         return
-    EvotorLanTransfer.objects.create(order=order, payload={
+    payload = {
         "transport": "cloud_demo", "lifecycle": True, "payment_timing": timing,
-    })
+    }
+    if site.uses_direct_evotor:
+        payload["backend"] = "direct"
+    EvotorLanTransfer.objects.create(order=order, payload=payload)
     order.payment_timing = timing
     if timing == "before":
         order.status = Order.Status.AWAITING
@@ -42,7 +45,7 @@ def cloud_transfers():
 def cloud_bonus_enabled(site=None):
     site = site or SiteSettings.load()
     return (site.kassa == SiteSettings.Kassa.EVOTOR and site.service_mode == SiteSettings.ServiceMode.COUNTER
-            and site.organization.domain.lower() == DEMO_HOST)
+            and (site.uses_direct_evotor or site.organization.domain.lower() == DEMO_HOST))
 
 
 def accepts_loyalty_guest(order, site=None):
@@ -64,7 +67,7 @@ def validate_cloud_redemption(order, site):
         raise ValidationError("Эта касса не поддерживает чек со списанием бонусов.")
     if "positions" in transfer.payload:
         raise ValidationError("Чек уже передан на Эвотор. Обновите заказ.")
-    from .evotor_lan import snapshot
+    from .evotor_receipts import snapshot
     # Tax is selected by the queue when preparing the receipt; it does not affect price allocation.
     snapshot(order, "NO_VAT", allow_awaiting=True, allow_cloud_bonus=True)
 
@@ -166,6 +169,9 @@ class EvotorOrderMixin:
             transfer = transfers.get(row.get('id'))
             if transfer:
                 row['evotor_refunded_amount'] = refund_totals.get(row.get('id'), '0')
+                if transfer.payload.get("backend") == "direct":
+                    row['evotor_cloud'] = True
+                    row['evotor_receipt_sent'] = 'positions' in transfer.payload
             if transfer and transfer.payload.get('lifecycle') is True:
                 row['evotor_cloud'] = True
                 row['payment_timing'] = transfer.payload['payment_timing']

@@ -21,6 +21,8 @@ services:
     restart: unless-stopped
 
   backend:
+    environment:
+      EVOTOR_DIRECT_HOSTS: demo.padacha.ru
     build:
       context: ./backend
       args:

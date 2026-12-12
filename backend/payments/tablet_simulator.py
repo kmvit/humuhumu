@@ -1,3 +1,5 @@
+from collections import Counter
+import re
 from decimal import Decimal
 from urllib.parse import urlsplit
 
@@ -44,7 +46,7 @@ def attempt_state(payment):
 
 
 @transaction.atomic
-def start(order, *, key, amount: Decimal, scenario, method, user):
+def start(order, *, key, amount: Decimal, scenario, method, user, water_units=""):
     order = Order.objects.select_for_update().get(pk=order.pk)
     external_id = f"pos-sim:{order.pk}:{key}"
     same = Payment.objects.filter(order=order, provider=PROVIDER, external_id=external_id).first()
@@ -61,6 +63,23 @@ def start(order, *, key, amount: Decimal, scenario, method, user):
         raise PaymentError("Сумма изменилась. Обновите заказ перед расчётом.")
     if pending_order_payments(order).exists():
         raise PaymentError("По заказу уже идёт расчёт.")
+    expected = Counter()
+    for item in order.items.select_related("variant"):
+        group, gtin = item.variant.marking
+        if group and group != "WATER_MARKED":
+            raise PaymentError("Симулятор поддерживает только маркированную воду.")
+        if gtin:
+            expected[(str(item.pk), gtin)] += item.quantity
+    checked = Counter()
+    serials = set()
+    for unit in water_units.split(";") if water_units else ():
+        match = re.fullmatch(r"([0-9]+):([0-9]{14}):([a-f0-9]{64})", unit)
+        if not match or match[3] in serials:
+            raise PaymentError("Некорректный или повторный код воды.")
+        checked[(match[1], match[2])] += 1
+        serials.add(match[3])
+    if checked != expected:
+        raise PaymentError("Требуется проверка марки каждой бутылки перед оплатой.")
     payment = Payment.objects.create(
         order=order, purpose=Payment.Purpose.ORDER, provider=PROVIDER,
         status=Payment.Status.PENDING, external_id=external_id, method=method, amount=amount,

@@ -20,13 +20,20 @@ class BillSelection(serializers.Serializer):
     ))
 
 
-def prepare_bill(data, committed, sync_times):
+def prepare_bill(data, committed, sync_times, *, direct=False):
     selection = BillSelection(data=data)
     selection.is_valid(raise_exception=True)
     table, guest, amount, lines = (selection.validated_data[key] for key in ("table", "guest", "amount", "lines"))
     orders = (Order.objects.select_for_update()
               .filter(table=table, status__in=[Order.Status.OPEN, Order.Status.AWAITING], paid_at=None)
               .order_by("pk").prefetch_related("items__variant__product__category", "items__modifiers"))
+    if direct:
+        from payments.evotor_tablet import recover_selection, remember_selection
+
+        original = dict(table=table, guest=guest, amount=str(amount), lines=sorted(lines))
+        recovered = recover_selection(list(orders), original)
+        if recovered:
+            return recovered
     sources, whole, selected = [], [], []
     for order in orders:
         items = list(order.items.all())
@@ -49,6 +56,8 @@ def prepare_bill(data, committed, sync_times):
     if sorted(actual) != sorted(lines) or total != amount:
         raise BillConflict("Счёт изменился. Обновите стол и проверьте позиции и сумму.")
     if len(sources) == 1 and whole:
+        if direct:
+            remember_selection(whole[0], original)
         return whole[0]
     if len(sources) > 1 and (any(o.bonus_spent for o in sources)
                              or len({o.client_id for o in sources}) > 1
@@ -85,4 +94,6 @@ def prepare_bill(data, committed, sync_times):
             target = order
     if target.payable != amount:
         raise BillConflict("Сумма чека изменилась. Проверьте стол.")
+    if direct:
+        remember_selection(target, original)
     return target

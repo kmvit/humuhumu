@@ -96,6 +96,7 @@ STATION_SERVED = {
 
 
 class TabletPaymentStartSerializer(serializers.Serializer):
+    water_units = serializers.CharField(required=False, max_length=65536)
     key = serializers.UUIDField()
     expected_payable = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal("0.01"))
     scenario = serializers.ChoiceField(choices=("success", "declined", "lost"))
@@ -1530,6 +1531,11 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
                 suffix = (f'{fields["scenario"]}:{fields["method"]}' if command == "start"
                           else str(fields["attempt_id"]))
                 verify_active_command(request, request.data.get("proof"), f"payment-{command}:{public_id}:{suffix}")
+            if command == "start" and fields.get("water_units"):
+                import hashlib
+                digest = hashlib.sha256(fields["water_units"].encode()).hexdigest()
+                verify_active_command(request, request.data.get("water_proof"),
+                                      f"water:{order.pk}:{fields['key']}:{digest}")
             order = self._lock_order(order.pk)
             row = PaymentRequest.objects.filter(order=order).select_related("payment").first()
             if row is not None and row.request_id != public_id:
@@ -1674,7 +1680,7 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             return Response({"detail": "Проверьте кассу и способ оплаты. Обновите страницу."}, status=409)
 
         try:
-            bill = prepare_bill(request.data, self._items_committed, self._sync_times)
+            bill = prepare_bill(request.data, self._items_committed, self._sync_times, direct=site.uses_direct_evotor)
             if route == "manual":
                 record_manual_payment(bill, method, request.user)
             elif route == "aqsi":

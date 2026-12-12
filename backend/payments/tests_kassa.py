@@ -22,7 +22,7 @@ from core.models import Organization, SiteSettings
 from orders.models import Order, OrderItemModifier, Table
 from users.models import User
 
-from .models import AcquiringCredentials, Payment
+from .models import AcquiringCredentials, EvotorCheckout, EvotorLanTransfer, EvotorReceiptAttempt, Payment
 from .providers import AqsiProvider
 from .services import settle_order
 
@@ -778,6 +778,43 @@ class HallRegisterTests(KassaBase):
         self.assertEqual(order.items.get().guest, 1)
         self.assertFalse(Payment.objects.exists())
         self.assertEqual(self.client.post(f"/api/orders/{guest.pk}/close/", {}).status_code, 409)
+
+    def test_aqsi_rejects_stale_evotor_route_before_splitting_bill(self):
+        order = self.grouped(1, 2)
+        calls = list(self.aqsi.calls)
+        for route in ("cloud", "lan"):
+            with self.subTest(route=route):
+                self.checkout(self.selection(1, order, route=route), 409)
+                self.assertEqual(Order.objects.count(), 1)
+                self.assertCountEqual(order.items.values_list("guest", flat=True), [1, 2])
+                self.assertEqual(self.aqsi.calls, calls)
+                self.assertFalse(Payment.objects.exists())
+                self.assertFalse(EvotorLanTransfer.objects.exists())
+                self.assertFalse(EvotorCheckout.objects.exists())
+                self.assertFalse(EvotorReceiptAttempt.objects.exists())
+
+    def test_aqsi_table_payment_without_evotor_queue(self):
+        site = SiteSettings.load()
+        self.assertEqual(site.evotor_backend, "legacy")
+        site.evotor_backend = "direct"
+        site.save(update_fields=["evotor_backend"])
+        self.assertFalse(site.uses_direct_evotor)
+        with self.settings(EVOTOR_CLOUD_QUEUE_DB=None, EVOTOR_LAN_PAYMENT_HOSTS=[]):
+            first, second = self.grouped(1), self.grouped(2)
+            bill = self.checkout(self.selection(None, first, second))
+            payment = Payment.objects.get(order=bill)
+            self.assertEqual((payment.provider, payment.amount), ("aqsi", 480))
+            self.assertEqual(list(self.aqsi.orders), [payment.external_id])
+            self.aqsi.paid(payment.external_id)
+            self.age(bill)
+            for _ in range(2):
+                self.assertEqual(self.client.get("/api/orders/?status=open").data, [])
+            bill.refresh_from_db()
+            self.assertEqual(bill.status, Order.Status.PAID)
+            self.assertEqual(Payment.objects.count(), 1)
+            self.assertFalse(EvotorLanTransfer.objects.exists())
+            self.assertFalse(EvotorCheckout.objects.exists())
+            self.assertFalse(EvotorReceiptAttempt.objects.exists())
 
     def test_bill_unavailable_on_counter_and_for_cook(self):
         order = self.grouped(1, 2)

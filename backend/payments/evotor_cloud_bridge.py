@@ -3,7 +3,7 @@ import hmac
 import os
 from uuid import UUID, uuid4
 from django.db import transaction
-from django.conf import settings
+from .evotor_devices import venue_guard
 from django.urls import path
 from rest_framework.decorators import api_view, permission_classes, authentication_classes
 from rest_framework.permissions import AllowAny
@@ -11,16 +11,12 @@ from rest_framework.response import Response
 from rest_framework.exceptions import PermissionDenied, ValidationError, NotFound
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from orders.models import Order
-from .models import EvotorLanTransfer
-from .evotor_lan import snapshot, record_result, data
-
-
-def venue_guard(request):
-    org = getattr(request, 'organization', None)
-    host = request.get_host().split(':')[0].lower()
-    if not org or not org.is_active or org.domain != host or host in getattr(settings, 'EVOTOR_CLOUD_EXCLUDED_HOSTS', ()):
-        raise PermissionDenied('Подключение кассы для этого заведения недоступно.')
-    return org
+from core.models import SiteSettings
+from . import evotor_devices
+from .models import EvotorCheckout, EvotorLanTransfer, EvotorConnection
+from .evotor_tablet import tablet_order, tablet_status
+from .evotor_lan import record_result, data
+from .evotor_receipts import snapshot
 
 
 def guard(request, staff=False, identify=False):
@@ -42,18 +38,28 @@ def guard(request, staff=False, identify=False):
 @permission_classes([AllowAny])
 @transaction.atomic
 def bridge(request, action):
-    user = guard(request, staff=action in ('prepare', 'status', 'identity', 'configure'), identify=action in ('identity', 'venue'))
+    user = guard(request, staff=action in ('prepare', 'status', 'identity', 'configure', 'tablet-status', 'tablet-order', 'device-admin'),
+                 identify=action in ('identity', 'venue'))
+    if action == 'device-admin':
+        return Response(evotor_devices.manage(request.data.get("action"), request.data, user))
+    if action == 'tablet-status':
+        response = tablet_status()
+        site = SiteSettings.load()
+        if evotor_devices.direct_setup(site):
+            response['devices'] = evotor_devices.devices() if user.role == "admin" else []
+            response['connected'] = site.uses_direct_evotor and EvotorConnection.objects.filter(device__revoked_at=None, device__isnull=False).exists()
+        return Response(response)
     if action in ('identity', 'venue'):
         org = request.organization
-        from core.models import SiteSettings
-        other_kassa = SiteSettings.load().kassa
+        site = SiteSettings.load()
         return Response({'venue_id': str(org.pk), 'venue_host': org.domain, 'venue_name': org.name,
-                         'role': user.role if user else None, 'other_kassa': other_kassa,
-                         'payment_timing': 'before' if SiteSettings.load().prepay_required else 'after'})
+                         'role': user.role if user else None, 'other_kassa': site.kassa,
+                         'direct_bills': site.uses_direct_evotor or EvotorCheckout.objects.exists(),
+                         'direct_setup': evotor_devices.direct_setup(site),
+                         'payment_timing': 'before' if site.prepay_required else 'after'})
     if action == 'configure':
         if user.role != 'admin':
             raise PermissionDenied('Требуются права владельца заведения.')
-        from core.models import SiteSettings
         site = SiteSettings.objects.select_for_update().get(pk=SiteSettings.load().pk)
         if site.kassa not in (SiteSettings.Kassa.NONE, SiteSettings.Kassa.EVOTOR):
             raise ValidationError('Сначала отключите прежнюю кассу в настройках оплаты.')
@@ -65,7 +71,7 @@ def bridge(request, action):
     if action == 'refund':
         from .evotor_cloud_refunds import record_refund
         return Response(record_refund(request.data.get('result')))
-    if action not in ('prepare', 'status', 'result'):
+    if action not in ('prepare', 'tablet-order', 'status', 'result'):
         raise NotFound()
     try:
         order_id = int(request.data.get('order_id'))
@@ -77,10 +83,20 @@ def bridge(request, action):
     transfer = EvotorLanTransfer.objects.filter(order=order).first()
     if transfer and transfer.payload.get('transport') != 'cloud_demo':
         raise ValidationError('Заказ уже передавался по Wi-Fi. Проверьте чек; облачная передача заблокирована.')
-    if action == 'prepare':
-        from core.models import SiteSettings
-        if not transfer and SiteSettings.load().kassa != SiteSettings.Kassa.EVOTOR:
+    if action == 'status' and transfer and transfer.payload.get("backend") == "direct":
+        return Response(tablet_order(order, user))
+    if action in ('prepare', 'tablet-order'):
+        site = SiteSettings.load()
+        if not transfer and site.kassa != SiteSettings.Kassa.EVOTOR:
             raise ValidationError('Эвотор не выбран для этого заведения. Обновите настройки кассы.')
+        if (transfer and transfer.payload.get("backend") == "direct") or (not transfer and site.uses_direct_evotor):
+            if action == 'tablet-order':
+                link = evotor_devices.locked_connection()
+                if not link.device_id or not site.uses_direct_evotor:
+                    raise evotor_devices.Conflict("Сначала выберите кассу Эвотора.")
+                return Response(tablet_order(order, user, dict(device_id=link.device_id, tax=link.tax,
+                                                              retry_of=request.data.get('retry_of'))))
+            raise ValidationError("Расчёт назначен приложению Эвотора. Повторная передача запрещена.")
         current_id = transfer.payload.get('command_id', str(transfer.pk)) if transfer else None
         retry_of = request.data.get('retry_of')
         previous = transfer.payload.get('previous_attempts', []) if transfer else []

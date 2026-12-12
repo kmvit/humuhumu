@@ -22,6 +22,11 @@ class OrderItemSerializer(serializers.ModelSerializer):
     # полное имя с вариантом: доскам и чекам не нужно собирать его самим
     product = serializers.IntegerField(source="variant.product_id", read_only=True)
     product_name = serializers.CharField(source="display_name", read_only=True)
+    water_gtin = serializers.SerializerMethodField()
+
+    def get_water_gtin(self, obj):
+        group, gtin = obj.variant.marking
+        return gtin if group == "WATER_MARKED" else ""
     variant_label = serializers.CharField(source="variant.label", read_only=True)
     subtotal = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     station = serializers.CharField(read_only=True)
@@ -32,7 +37,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = OrderItem
         fields = (
-            "id", "variant", "variant_label", "product", "product_name",
+            "id", "variant", "water_gtin", "variant_label", "product", "product_name",
             "station", "status", "guest", "quantity", "unit_price", "subtotal",
             "modifiers", "options_text",
         )

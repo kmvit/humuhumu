@@ -217,6 +217,19 @@ class SiteSettings(TenantMixin):
         AQSI = "aqsi", "aQsi (смарт-касса Т-Банка)"
         EVOTOR = "evotor_cloud", "Эвотор"
 
+    class EvotorBackend(models.TextChoices):
+        LEGACY = "legacy", "Мост"
+        DIRECT = "direct", "Прямой обмен"
+
+    evotor_backend = models.CharField(
+        max_length=8, choices=EvotorBackend.choices, editable=False,
+        default=EvotorBackend.LEGACY, db_default="legacy",
+    )
+
+    @property
+    def uses_direct_evotor(self):
+        return self.kassa == self.Kassa.EVOTOR and self.evotor_backend == self.EvotorBackend.DIRECT
+
     # Касса заведения, на которую уходит заказ «Оплатить на кассе». Отдельно
     # от эквайринга: онлайн-оплата и касса у окна — разные договоры и
     # разные устройства, заведение может иметь одно без другого. Ключ

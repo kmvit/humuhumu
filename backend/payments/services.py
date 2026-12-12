@@ -15,7 +15,7 @@ from orders.models import Order
 from orders.services import start_order
 
 from .acquiring import AcquiringError, acquirers, get_acquirer
-from .models import Payment
+from .models import EvotorLanTransfer, Payment
 from .providers import KassaError, get_provider, is_kassa, kassa_only
 
 
@@ -28,6 +28,12 @@ class PaymentError(Exception):
 
 def pending_order_payments(order):
     return Payment.objects.filter(order=order, purpose=Payment.Purpose.ORDER, status=Payment.Status.PENDING)
+
+
+def _guard_direct_checkout(order):
+    # Выбор кассы мог измениться между отправкой счёта и ответом терминала.
+    if EvotorLanTransfer.objects.filter(order=order, payload__backend="direct").exists():
+        raise PaymentError("Заказ уже передан на Эвотор. Проверьте состояние чека.")
 
 
 def accrue_bonuses(order: Order) -> None:
@@ -48,12 +54,14 @@ def record_manual_payment(order: Order, method: str, user=None) -> Order:
     Создаёт запись платежа и закрывает заказ — чтобы у каждого оплаченного
     заказа был Payment (единый реестр), как и при оплате через терминал.
     """
+    order = Order.objects.select_for_update().get(pk=order.pk)
     if order.payment_timing and not order.is_ready:
         raise PaymentError("Сначала отметьте заказ готовым.")
     pm = method if method in Payment.Method.values else Payment.Method.CASH
     # Предоплаченный заказ закрывается без второго платежа: деньги уже
     # в реестре. Иначе выручка дня удвоилась бы на каждом таком заказе.
     if order.paid_at is None:
+        _guard_direct_checkout(order)
         if pending_order_payments(order).exists():
             raise PaymentError("Расчёт уже начат. Дождитесь подтверждения оплаты.")
         if kassa_only():
@@ -394,6 +402,8 @@ def record_prepayment(order: Order, method: str, user=None) -> Order:
     наличными: без неё на стойке с предоплатой он не смог бы заказать
     вовсе, а бариста — принять у него деньги.
     """
+    order = Order.objects.select_for_update().get(pk=order.pk)
+    _guard_direct_checkout(order)
     if order.status != Order.Status.UNPAID:
         raise PaymentError("Этот заказ не ждёт оплаты")
     # Заведение с подключённой кассой принимает деньги только через неё:
@@ -461,6 +471,7 @@ def _start_terminal_payment(order: Order, method: str) -> Payment:
     from core.models import SiteSettings
     if SiteSettings.load().kassa == SiteSettings.Kassa.EVOTOR:
         raise PaymentError("Отправьте заказ через подключение Эвотора.")
+    _guard_direct_checkout(order)
     if order.payment_timing == "after" and not order.is_ready:
         raise PaymentError("Сначала приготовьте заказ и отметьте «Готов».")
     provider = get_provider()
@@ -693,6 +704,7 @@ def _start_online_payment(order: Order, *, return_url: str) -> tuple[Payment, st
     order = Order.objects.select_for_update().get(pk=order.pk)
     if order.status not in ONLINE_PAYABLE or order.paid_at:
         raise PaymentError("Оплатить можно только незакрытый заказ")
+    _guard_direct_checkout(order)
     if pending_kassa_payments(order).exists():
         raise PaymentError("Заказ уже на кассе. Дождитесь подтверждения оплаты.")
 

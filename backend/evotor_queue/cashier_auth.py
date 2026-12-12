@@ -11,8 +11,10 @@ _CASHIER_ROUTE = re.compile(
 )
 
 
-def cashier_authorization(host, path, headers):
-    if host.lower() != "demo.padacha.ru" or not _CASHIER_ROUTE.fullmatch(path):
+def cashier_authorization(host, path, headers, *, direct=False):
+    if not direct and host.lower() != "demo.padacha.ru":
+        return None
+    if not _CASHIER_ROUTE.fullmatch(path) and not (direct and path.startswith("/api/evotor/")):
         return None
     token = headers.get("X-Padacha-Cashier-Token", "")
     if not token or len(token) > 8000 or not re.fullmatch(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+){2}", token):

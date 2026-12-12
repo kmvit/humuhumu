@@ -75,8 +75,16 @@ class OrganizationJWTAuthentication(JWTAuthentication):
 
     def get_header(self, request):
         if "X-Padacha-Cashier-Token" in request.headers:
-            cashier = cashier_authorization(request.get_host(), request.path_info, request.headers)
+            direct = "X-Padacha-Device" in request.headers
+            cashier = cashier_authorization(request.get_host(), request.path_info, request.headers, direct=direct)
             if cashier:
+                if direct and not request.path_info.startswith("/api/evotor/"):
+                    from payments.evotor_api import _authenticate
+                    from payments.models import EvotorConnection
+                    from core.models import SiteSettings
+                    device = _authenticate(request)
+                    if not SiteSettings.load().uses_direct_evotor or not EvotorConnection.objects.filter(device=device).exists():
+                        raise AuthenticationFailed("Касса отключена.")
                 return cashier.encode("ascii")
         return super().get_header(request)
 

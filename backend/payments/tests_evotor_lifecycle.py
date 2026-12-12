@@ -70,6 +70,24 @@ class LifecycleTests(CloudBridgeTests):
         self.assertEqual(self.action(order, 'close').status_code, 200)
         self.assertEqual(Payment.objects.filter(order_id=order['id']).count(), 1)
 
+    def test_counter_receipt_keeps_original_provider_after_switch_to_aqsi(self):
+        order = self.create()
+        transfer = self.send(order)
+        self.assertEqual(transfer.status_code, 200, transfer.data)
+        site = SiteSettings.load()
+        site.kassa = SiteSettings.Kassa.AQSI
+        site.save(update_fields=["kassa"])
+
+        self.assertEqual(self.action(order, "pay_terminal").status_code, 400)
+        self.pay(order, transfer.data)
+        payment = Payment.objects.get(order_id=order["id"])
+        self.assertEqual(payment.provider, "evotor_cloud")
+        self.assertEqual(payment.status, Payment.Status.SUCCEEDED)
+        paid = self.get_order(order)
+        self.assertEqual(paid["payment_timing"], "before")
+        self.assertIsNotNone(paid["paid_at"])
+        self.assertIsNone(paid["closed_at"])
+
     def test_items_can_change_until_receipt_is_sent(self):
         order = self.create()
         items = {'items': [{'variant': self.variant.pk, 'quantity': 2}]}

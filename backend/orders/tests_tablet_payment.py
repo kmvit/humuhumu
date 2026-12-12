@@ -38,6 +38,32 @@ class TabletPaymentSimulatorTests(OrderFlowBase):
             "key": str(key or uuid4()), "expected_payable": amount,
         }, format="json")
 
+    def test_water_requires_signed_matching_units_before_simulated_charge(self):
+        import hashlib
+        gtin = "05391546970007"
+        self.latte_v.water_gtin = gtin
+        self.latte_v.save(update_fields=["water_gtin"])
+        self.assertEqual(self.start("success").status_code, 409)
+        self.assertFalse(Payment.objects.exists())
+        key = ec.generate_private_key(ec.SECP256R1())
+        self.client.force_authenticate(User.objects.create_user(username="water-owner", role=User.Role.ADMIN))
+        self.assertEqual(self.client.post("/api/pos/tablet/binding/",
+                         signed_proof(self.client, key, "bind", 0)).status_code, 200)
+        self.client.force_authenticate(self.waiter)
+        attempt = str(uuid4())
+        item = self.order.items.get()
+        unit = f"{item.pk}:{gtin}:" + "a" * 64
+        body = {"action": "start", "scenario": "success", "method": "card", "key": attempt,
+                "expected_payable": "240.00", "water_units": unit}
+        self.assertNotEqual(self.client.post(self.url, body, format="json").status_code, 200)
+        for units, status in [(unit + ";" + unit, 409), (unit, 200)]:
+            body["water_units"] = units
+            digest = hashlib.sha256(units.encode()).hexdigest()
+            body["water_proof"] = signed_proof(self.client, key, f"water:{self.order.pk}:{attempt}:{digest}", 1)
+            self.assertFalse(Payment.objects.exists())
+            result = self.client.post(self.url, body, format="json")
+            self.assertEqual(result.status_code, status, result.data)
+
     def test_flag_localhost_and_hardware_are_checked(self):
         self.assertEqual(self.client.get(self.url, HTTP_HOST="outside.example").status_code, 404)
         with override_settings(POS_PAYMENT_SIMULATOR=False):

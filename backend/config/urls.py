@@ -46,6 +46,7 @@ from payments.views import (
 )
 from payments.views import callback as payment_callback
 from payments.evotor_probe import page as evotor_probe_page
+from payments.evotor_api import tablet_admin as evotor_tablet_admin
 from shifts.views import ShiftViewSet
 from users.staff import StaffViewSet
 from users.views import LoginView, MeView, RegisterView
@@ -93,6 +94,8 @@ router.register(
 api_patterns = [
     *([path("evotor-probe/", include("payments.evotor_probe_urls"))] if getattr(settings, "EVOTOR_PROBE_ENABLED", False) else []),
     path("internal/evotor-cloud/", include("payments.evotor_cloud_bridge")),
+    path("evotor/", include("payments.evotor_api")),
+    path("evotor-cloud/admin/<str:action>/", evotor_tablet_admin),
     # авторизация
     path("pos/tablet/challenge/", tablet.challenge),
     path("pos/tablet/binding/", tablet.binding),

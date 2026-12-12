@@ -19,6 +19,7 @@ if DEBUG:
 EVOTOR_LAN_HOSTS = [h.strip().lower() for h in os.getenv("EVOTOR_LAN_HOSTS", "").split(",") if h.strip()]
 EVOTOR_LAN_PAYMENT_HOSTS = [h.strip().lower() for h in os.getenv("EVOTOR_LAN_PAYMENT_HOSTS", "").split(",") if h.strip()]
 EVOTOR_PROBE_ENABLED = False
+EVOTOR_DIRECT_HOSTS = tuple(h.strip().lower() for h in os.getenv("EVOTOR_DIRECT_HOSTS", "").split(",") if h.strip())
 EVOTOR_CLOUD_EXCLUDED_HOSTS = [
     host.strip().lower()
     for host in os.getenv("EVOTOR_CLOUD_EXCLUDED_HOSTS", "").split(",")

@@ -33,7 +33,7 @@ class ProductVariantInline(admin.TabularInline):
     extra = 0
     min_num = 1
     fields = (
-        "label", "price", "weight_grams", "prep_minutes",
+        "label", "price", "marking_type", "gtin", "water_gtin", "weight_grams", "prep_minutes",
         "is_stopped", "is_active", "sort_order",
     )
 

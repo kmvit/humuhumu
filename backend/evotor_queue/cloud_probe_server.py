@@ -123,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
                 role, venue, host = None, None, None
                 if action.startswith('admin/'):
                     identity = self.require_admin(allow_waiter=action in ('admin/order', 'admin/order-status', 'admin/status'))
-                    venue = QUEUE.register_venue(identity)
+                    venue = identity['venue_id'] if identity.get('direct_setup') else QUEUE.register_venue(identity)
                     role, host = identity['role'], identity['venue_host']
                 size = int(self.headers.get('Content-Length', '0'))
                 if not 1 <= size <= 65536 or self.headers.get('Transfer-Encoding'):
@@ -131,6 +131,21 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict):
                     raise QueueError(400, 'Ожидается JSON объект')
+                if action.startswith('admin/') and identity.get('direct_setup'):
+                    route = {'admin/order': 'tablet-order', 'admin/order-status': 'status',
+                             'admin/status': 'tablet-status'}.get(action)
+                    if action in ('admin/pair', 'admin/settings', 'admin/settings-save', 'admin/revoke'):
+                        route = 'device-admin'
+                        body['action'] = action.split('/')[1]
+                    if not route:
+                        raise QueueError(409, 'Пробные команды отключены для прямой кассы.')
+                    reply = bridge(route, body, self.staff_authorization(), host=host, venue=venue)
+                    if action == 'admin/order' and 'queue' not in reply:
+                        raise QueueError(409, 'Завершите прежнюю передачу на кассе.')
+                    if action == 'admin/order-status':
+                        reply.setdefault('queue', None)
+                    self.reply(200, reply)
+                    return
                 if action == 'admin/settings-save' and body.get('device_id') and identity.get('other_kassa', 'none') not in ('none', 'evotor_cloud'):
                     raise QueueError(409, 'Сначала отключите прежнюю кассу в настройках оплаты, затем выберите Эвотор.')
                 if action == 'admin/settings-save':
@@ -143,11 +158,14 @@ class Handler(BaseHTTPRequestHandler):
                     if action == 'admin/order':
                         # Only a server-generated immutable snapshot can enter this queue.
                         settings = QUEUE.transact('internal/order-settings', {}, venue=venue)
-                        transfer = bridge('prepare', {'order_id': body.get('order_id'), 'device_id': settings['device_id'], 'tax': settings['tax'], 'retry_of': body.get('retry_of')}, auth, host=host, venue=venue)
-                        queued = QUEUE.transact('internal/order', {'id': transfer['id'], 'device_id': transfer['payload']['device_id'], 'kind': 'order_receipt', 'payload': transfer['payload']}, venue=venue)
+                        prepare = 'tablet-order' if identity.get('direct_bills') else 'prepare'
+                        transfer = bridge(prepare, {'order_id': body.get('order_id'), 'device_id': settings['device_id'], 'tax': settings['tax'], 'retry_of': body.get('retry_of')}, auth, host=host, venue=venue)
+                        if 'queue' not in transfer:
+                            QUEUE.transact('internal/order', {'id': transfer['id'], 'device_id': transfer['payload']['device_id'], 'kind': 'order_receipt', 'payload': transfer['payload']}, venue=venue)
                     else:
                         transfer = bridge('status', body, auth, host=host, venue=venue)
-                    transfer['queue'] = QUEUE.command_status(transfer['id'], venue=venue) if transfer['id'] else None
+                    if 'queue' not in transfer:
+                        transfer['queue'] = QUEUE.command_status(transfer['id'], venue=venue) if transfer['id'] else None
                     self.reply(200, transfer)
                 else:
                     if action == 'pair':
@@ -170,6 +188,11 @@ class Handler(BaseHTTPRequestHandler):
                         bridge('configure', reply, self.headers.get('Authorization', ''), host=host, venue=venue)
                     if action == 'admin/status':
                         reply['connected'] = reply['connected'] and identity.get('other_kassa') == 'evotor_cloud'
+                        if identity.get('direct_bills'):
+                            direct = bridge('tablet-status', {}, self.staff_authorization(), host=host, venue=venue)
+                            reply['commands'] = direct['commands'] + reply['commands']
+                            known = {row['receipt'] for row in reply['refunds']}
+                            reply['refunds'].extend(row for row in direct['refunds'] if row['receipt'] not in known)
                     if action in ('admin/settings', 'admin/settings-save'):
                         reply['payment_timing'] = identity.get('payment_timing', 'before')
                     if action == 'admin/settings':

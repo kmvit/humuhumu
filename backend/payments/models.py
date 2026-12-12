@@ -277,3 +277,96 @@ class EvotorLanTransfer(TenantModel):
     payload = models.JSONField()
     result = models.JSONField(default=dict)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class EvotorDevice(TenantModel):
+    """Привязка терминала к заведению, независимая от смены кассира."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=100)
+    token_hash = models.CharField(max_length=128, editable=False)
+    app_version = models.CharField(max_length=64, blank=True)
+    capabilities = models.JSONField(default=dict, blank=True)
+    last_seen = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+
+class EvotorConnection(TenantModel):
+    """Выбранная касса, НДС и одна действующая заявка привязки заведения."""
+
+    device = models.ForeignKey(EvotorDevice, null=True, on_delete=models.PROTECT, related_name="+")
+    tax = models.CharField(max_length=16, blank=True)
+    revision = models.PositiveIntegerField(default=0)
+    code_hash = models.CharField(max_length=128, blank=True, editable=False)
+    expires_at = models.DateTimeField(null=True)
+    failures = models.PositiveSmallIntegerField(default=0)
+    paired = models.ForeignKey(EvotorDevice, null=True, on_delete=models.SET_NULL, related_name="+")
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["organization"], name="evotor_one_connection_per_org"),
+        ]
+
+
+class EvotorTableSelection(TenantModel):
+    """Исходные строки планшета до объединения или разделения заказов."""
+
+    order = models.OneToOneField("orders.Order", on_delete=models.CASCADE)
+    selection = models.JSONField()
+
+
+class EvotorCheckout(TenantModel):
+    """Счёт в очереди. Деньги учитываются только в Payment."""
+
+    class State(models.TextChoices):
+        QUEUED = "queued"
+        CLAIMED = "claimed"
+        MARKING = "marking"
+        OPENING = "opening"
+        OPENED = "receipt_opened"
+        RECONCILE = "reconcile"
+        PAID = "paid"
+        RETURNED = "returned"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.ForeignKey("orders.Order", on_delete=models.PROTECT)
+    device = models.ForeignKey(EvotorDevice, on_delete=models.PROTECT)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    claimed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, related_name="+")
+    backend = models.CharField(max_length=8, editable=False, default="direct")
+    mode = models.CharField(max_length=8)
+    payment_timing = models.CharField(max_length=6, blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    snapshot = models.JSONField(editable=False)
+    state = models.CharField(max_length=16, choices=State.choices, default=State.QUEUED)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["order"], condition=~models.Q(state__in=["returned", "paid"]),
+                                    name="evotor_active_checkout_per_order"),
+            models.CheckConstraint(check=models.Q(amount__gt=0), name="evotor_positive_amount"),
+        ]
+        indexes = [models.Index(fields=["device", "state", "created_at"], name="evotor_device_queue")]
+
+
+class EvotorReceiptAttempt(TenantModel):
+    """Один вызов SDK. До получения доказательства исхода касса занята."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    checkout = models.ForeignKey(EvotorCheckout, on_delete=models.PROTECT, related_name="attempts")
+    device = models.ForeignKey(EvotorDevice, on_delete=models.PROTECT)
+    receipt_uuid = models.UUIDField(null=True, unique=True)
+    payment = models.OneToOneField(Payment, on_delete=models.PROTECT, null=True)
+    evidence = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["device"], condition=models.Q(finished_at=None),
+                                    name="evotor_one_open_per_device"),
+            models.UniqueConstraint(fields=["checkout"], condition=models.Q(finished_at=None),
+                                    name="evotor_one_open_per_checkout"),
+        ]
