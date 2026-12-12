@@ -399,6 +399,7 @@ class OrderItem(TenantModel):
     )
     # номер гостя для раздельного счёта; пусто = общий заказ
     guest = models.PositiveSmallIntegerField("Гость", null=True, blank=True)
+    served_at = models.DateTimeField("Подано", null=True, blank=True, editable=False)
     # Когда по тех карте блюда списали ингредиенты со склада. Проставляется
     # один раз — при первом переводе позиции в «готово» (см. inventory.services).
     stock_written_off_at = models.DateTimeField(

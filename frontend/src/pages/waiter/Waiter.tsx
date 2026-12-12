@@ -1,6 +1,6 @@
 import { loadLink, sendLanOrder } from "../../evotorLan";
 import KassaPaid from "../counter/KassaPaid";
-import { useCloudOrders, EvotorCloudOrder } from "../counter/EvotorCloud";
+import { useCloudOrders, EvotorCloudOrder, onRegister } from "../counter/EvotorCloud";
 import { EvotorLanSettings, EvotorLanOrder, useEvotorPayments } from "../counter/EvotorLan";
 import Hall from "../Hall";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -228,9 +228,12 @@ export default function Waiter() {
     const key = `${order.id}:${station}`;
     setBusyServe(key);
     try {
-      await patch(`/orders/${order.id}/serve/`, { station });
-      await Promise.all([reloadServe(), reload()]);
+      const item_ids = order.items.filter(item => item.station === station && !item.served_at).map(item => item.id);
+      await patch(`/orders/${order.id}/serve/`, { station, item_ids });
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Обновите список подачи.", "bad");
     } finally {
+      await Promise.all([reloadServe(), reload()]);
       setBusyServe(null);
     }
   }
@@ -362,11 +365,17 @@ export default function Waiter() {
   }
 
   const route = cloud ? "cloud" : lan ? "lan" : aqsi ? "aqsi" : "manual";
-  const canBill = unpaid.length > 0 && unpaid.every(o =>
-    o.status === "open" && !o.payment_pending && !o.kassa_waiting && !o.evotor_receipt_sent && !o.tablet_payment_state);
+  const atRegister = (o: Order) => (cloud || o.evotor_cloud) && onRegister(cloudOrders, o);
+  const canBill = (guest: number | null) => {
+    const rows = cloud && guest !== null
+      ? unpaid.filter(o => o.items.some(i => (i.guest ?? 0) === guest))
+      : unpaid;
+    return rows.length > 0 && rows.every(o => o.status === "open" && !o.payment_pending &&
+      !o.kassa_waiting && !o.evotor_receipt_sent && !o.tablet_payment_state && !atRegister(o));
+  };
 
   function chooseBill(guest: number | null) {
-    if (!selected || !canBill) return;
+    if (!selected || !canBill(guest)) return;
     const lines: number[][] = [];
     let cents = 0;
     for (const order of unpaid) {
@@ -395,14 +404,17 @@ export default function Waiter() {
       if (lan && !link) throw new Error("Сначала подключите Эвотор по Wi-Fi.");
       const { table, guest, lines, amount } = bill;
       const result = await post<{order_id: number}>("/orders/table_bill/", { table, guest, lines, amount, route, method });
-      if (cloud) await post("/evotor-cloud/admin/order/", { order_id: result.order_id });
+      if (cloud) {
+        await post("/evotor-cloud/admin/order/", { order_id: result.order_id });
+        await cloudOrders.refresh();
+      }
       if (link) {
         const receipt = await sendLanOrder(result.order_id, link);
         if (!["receipt_opened", "receipt_paid"].includes(receipt.status)) {
           throw new Error(receipt.message || "Проверьте чек на Эвоторе.");
         }
       }
-      notify(route === "manual" ? `${bill.label} · оплачено` : "Чек передан на кассу. Дождитесь оплаты.", "ok");
+      notify(route === "manual" ? `${bill.label} · оплачено` : "Счёт передан на кассу. Дождитесь оплаты.", "ok");
       if (route === "manual" && bill.guest === null) setSelected(null);
     } catch (e) {
       notify(e instanceof Error ? e.message : "Обновите стол и проверьте статус оплаты.", "bad");
@@ -782,7 +794,7 @@ export default function Waiter() {
                         key={it.id}
                         className={
                           "between" +
-                          ((it.station === "kitchen" ? o.food_served : o.drinks_served) ? " item-served" : "")
+                          ((it.served_at || (it.station === "kitchen" ? o.food_served : o.drinks_served)) ? " item-served" : "")
                         }
                       >
                         <span className="row-body">
@@ -795,7 +807,7 @@ export default function Waiter() {
                           )}
                           <button
                             className={"badge guest-chip ml-2" + (it.guest ? " open" : "")}
-                            disabled={busyGuest === it.id || sending || o.status !== "open" || !!o.paid_at || !!o.payment_pending || !!o.evotor_receipt_sent}
+                            disabled={busyGuest === it.id || sending || o.status !== "open" || !!o.paid_at || !!o.payment_pending || !!o.evotor_receipt_sent || !!atRegister(o)}
                             title="Тап — сменить гостя"
                             onClick={() => cycleGuest(o, it)}
                           >
@@ -812,7 +824,7 @@ export default function Waiter() {
                             <span className="muted sm">{it.options_text}</span>
                           )}
                         </span>
-                        {confirmId === it.id ? (
+                        {atRegister(o) ? <span className="num">× {it.quantity}</span> : confirmId === it.id ? (
                           <span className="inline tight">
                             <span className="muted sm">Убрать?</span>
                             <button
@@ -912,7 +924,7 @@ export default function Waiter() {
                   ) : null}
 
                   {/* инлайн-перенос на другой стол: весь заказ или отмеченные позиции */}
-                  {moveFor === o.id && (
+                  {moveFor === o.id && !atRegister(o) && (
                     <div className="mt-3">
                       <div className="between">
                         <span className="muted sm">
@@ -957,7 +969,7 @@ export default function Waiter() {
                   )}
 
                   {/* второстепенные действия — компактный ряд */}
-                  {commentEdit !== o.id && moveFor !== o.id && o.status !== "awaiting" && (
+                  {commentEdit !== o.id && moveFor !== o.id && o.status !== "awaiting" && !atRegister(o) && (
                     <div className="wrap mt-3">
                       <button className="btn sm ghost" onClick={() => setAddFor(o)}>
                         <Icon name="plus" size={15} /> Позиция
@@ -993,7 +1005,7 @@ export default function Waiter() {
                   ) : !o.paid_at && (cloud || o.evotor_cloud || lan || aqsi || (!DEV && o.kassa_waiting)) ? (
                     <div className="rule-top mt-3">
                       {o.kassa_waiting ? <KassaPaid order={o} onDone={reload} disabled={sending} />
-                        : cloud || o.evotor_cloud ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} />
+                        : cloud || o.evotor_cloud ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} amount={o.payable} sent={o.evotor_receipt_sent} />
                         : o.payment_pending || o.status === "awaiting" ? <p>Ожидаем оплату</p>
                         : lan ? <EvotorLanOrder orderId={o.id} />
                         : <>
@@ -1081,7 +1093,9 @@ export default function Waiter() {
                     <div className="between" key={g}>
                       <span>{g === 0 ? "Общие позиции" : `Гость ${g}`}</span>
                       <span className="num">{sum.toLocaleString("ru")} ₽</span>
-                      <button className="btn sm" disabled={sending || !canBill} onClick={() => chooseBill(g)}>Рассчитать</button>
+                      {cloud && unpaid.some(o => atRegister(o) && o.items.some(i => (i.guest ?? 0) === g))
+                        ? <span className="badge pending">На кассе</span>
+                        : <button className="btn sm" disabled={sending || !canBill(g)} onClick={() => chooseBill(g)}>Рассчитать</button>}
                     </div>
                   ))}
                 </div>
@@ -1089,7 +1103,7 @@ export default function Waiter() {
             </div>
           )}
 
-          {bill && bill.table === selected ? (
+          {bill && bill.table === selected && canBill(bill.guest) ? (
             <div className="rule-top mt-4">
               <strong>{bill.label} · {Number(bill.amount).toLocaleString("ru")} ₽</strong>
               {route === "manual" ? (
@@ -1105,7 +1119,7 @@ export default function Waiter() {
               <button className="btn sm ghost" onClick={() => setComposeFor(selected)}>
                 <Icon name="plus" size={16} /> Новый заказ
               </button>
-              {canBill && (
+              {canBill(null) && (
                 <button className="btn" disabled={sending} onClick={() => chooseBill(null)}>
                   Рассчитать весь стол · {selTotal.toLocaleString("ru")} ₽
                 </button>

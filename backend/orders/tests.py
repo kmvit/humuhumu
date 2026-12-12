@@ -60,6 +60,56 @@ class OrderFlowBase(APITestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
 
 
+class HallServingTests(OrderFlowBase):
+    def setUp(self):
+        super().setUp()
+        site = SiteSettings.load()
+        site.plan = site.service_mode = "hall"
+        site.workplaces = ["orders", "bar", "kitchen"]
+        site.save()
+        self.client.force_authenticate(self.waiter)
+        self.order = Order.objects.create(table="7", waiter=self.waiter, total=240)
+        self.first = self.order.items.create(variant=self.latte_v, unit_price=240, status="ready")
+        self.order.drinks_ready_at = timezone.now()
+        self.order.save()
+        self.url = f"/api/orders/{self.order.pk}/"
+
+    def test_only_new_items_reappear_after_serving(self):
+        for _ in range(2):
+            self.assertEqual(self.client.patch(self.url + "serve/", {"station": "bar"}).status_code, 200)
+        added = self.client.post(self.url + "add_items/", {"items": [
+            {"variant": self.latte_v.pk, "quantity": 1}]}, format="json")
+        self.assertEqual(added.status_code, 200, added.data)
+        self.assertEqual(self.client.patch(self.url + "serve/", {"station": "bar"}).status_code, 409)
+        second = self.order.items.last()
+        self.client.force_authenticate(User.objects.create_user("bar", role="bar"))
+        ready = self.client.patch(self.url + "drinks_status/", {"status": "ready"})
+        self.assertEqual(ready.status_code, 200, ready.data)
+        self.client.force_authenticate(self.waiter)
+        serving = self.client.get("/api/orders/?serve=1").data
+        self.assertEqual([i["id"] for i in serving[0]["items"]], [second.pk])
+        full = self.client.get(self.url).data
+        self.assertEqual(len(full["items"]), 2)
+        self.assertEqual(full["payable"], "480.00")
+        self.assertTrue(full["items"][0]["served_at"])
+        self.assertIsNone(full["items"][1]["served_at"])
+        for ids, expected in (([self.first.pk], 409), ([second.pk], 200)):
+            reply = self.client.patch(self.url + "serve/", {"station": "bar", "item_ids": ids}, format="json")
+            self.assertEqual(reply.status_code, expected, reply.data)
+        self.assertEqual(self.client.get("/api/orders/?serve=1").data, [])
+
+    def test_old_counter_order_stays_out_of_hall_lists(self):
+        old = Order.objects.create(payment_timing="before", paid_at=timezone.now(), drinks_ready_at=timezone.now())
+        old.items.create(variant=self.latte_v, unit_price=240, status="ready")
+        for query in ("status=open", "serve=1", "station=bar"):
+            if query == "station=bar":
+                self.client.force_authenticate(User.objects.create_user("bar", role="bar"))
+            response = self.client.get("/api/orders/?" + query)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual([row["id"] for row in response.data], [self.order.pk])
+        self.assertTrue(Order.objects.filter(pk=old.pk).exists())
+
+
 class CounterModeTests(OrderFlowBase):
     """Стойка: гость заказывает по QR и забирает по номеру.
 

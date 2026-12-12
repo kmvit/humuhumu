@@ -262,6 +262,12 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
             ),
         )
         params = self.request.query_params
+        # После переключения формата у старой «Стойки» могут оставаться
+        # незакрытые заказы. Не смешиваем их с обслуживанием столов.
+        if (self.action == "list" and (params.get("station") or params.get("serve") == "1"
+                                      or params.get("status") == Order.Status.OPEN)
+                and SiteSettings.load().service_mode == "hall"):
+            qs = qs.exclude(table="", payment_timing__in=["before", "after"], fulfillment__isnull=True)
         # активные заказы: открытые + оплаченные сегодня (оплата вперёд — кухня
         # ещё готовит). Историю оплаченных не тянем, чтобы не залить доску.
         active = (
@@ -331,6 +337,11 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
         if request.query_params.get("status") in (Order.Status.OPEN, Order.Status.PAID):
             settle_waiting_kassa()
         response = super().list(request, *args, **kwargs)
+        if request.query_params.get("serve") == "1":
+            # В этой выборке клиент показывает только порции для подачи.
+            # Карточка стола и чек по-прежнему получают полный состав.
+            for row in response.data:
+                row["items"] = [item for item in row["items"] if not item["served_at"]]
         if request.query_params.get("with_training") == "1" and request.query_params.get("status") == "open":
             from .training_delivery import training_rows
             response.data.extend(training_rows(request))
@@ -966,13 +977,24 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
     def serve(self, request, pk=None):
         """Официант отметил, что отнёс готовое станции гостю (kitchen/bar)."""
         order = self.get_object()
-        field = STATION_SERVED.get(request.data.get("station"))
+        station = request.data.get("station")
+        field = STATION_SERVED.get(station)
         if not field:
             return Response(
                 {"detail": "Неверная станция"}, status=status.HTTP_400_BAD_REQUEST
             )
         if getattr(order, field) is None:
-            setattr(order, field, timezone.now())
+            items = [i for i in order.items.all() if i.station == station and not i.served_at]
+            if not items or any(i.status != Order.StationStatus.READY for i in items):
+                return Response({"detail": "Станция ещё готовит заказ. Обновите список подачи."}, status=409)
+            expected = request.data.get("item_ids")
+            if expected is not None and expected != [i.pk for i in items]:
+                return Response({"detail": "Состав подачи изменился. Обновите список."}, status=409)
+            now = timezone.now()
+            for item in items:
+                item.served_at = now
+            OrderItem.objects.bulk_update(items, ["served_at"])
+            setattr(order, field, now)
             order.save(update_fields=[field])
         return Response(OrderSerializer(order).data)
 
@@ -989,9 +1011,8 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
     def _sync_times(self, order, station):
         """Проставить/сбросить таймстемпы станции по агрегату статусов её позиций."""
         started, ready = STATION_TIMES[station]
-        agg = Order.aggregate_status(
-            i.status for i in order.items.all() if i.station == station
-        )
+        items = [i for i in order.items.all() if i.station == station]
+        agg = Order.aggregate_status(i.status for i in items)
         now = timezone.now()
         changed = []
         if agg in (Order.StationStatus.IN_PROGRESS, Order.StationStatus.READY):
@@ -1003,10 +1024,14 @@ class OrderViewSet(EvotorOrderMixin, viewsets.ModelViewSet):
                 setattr(order, ready, now); changed.append(ready)
         elif getattr(order, ready) is not None:
             setattr(order, ready, None); changed.append(ready)
-            # станция вышла из готовности (напр. дозаказ) — снимаем «подано»,
-            # чтобы после повторной готовности заказ снова попал в ленту «К подаче»
-            if getattr(order, served) is not None:
-                setattr(order, served, None); changed.append(served)
+        # Отметки строк переезжают вместе с ними при переносе и разделении счёта.
+        if items and all(item.served_at for item in items):
+            last_served = max(item.served_at for item in items)
+        else:
+            last_served = None
+        if getattr(order, served) != last_served:
+            setattr(order, served, last_served)
+            changed.append(served)
         if changed:
             order.save(update_fields=changed)
 

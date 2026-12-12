@@ -210,6 +210,7 @@ export interface OrderItemModifier {
 
 export interface OrderItem {
   id: number;
+  served_at?: string | null;
   /** Что продано. Цена уже зафиксирована в unit_price. */
   variant: number;
   /** «0,33 л» — пусто, если у товара один вариант. */

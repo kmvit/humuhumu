@@ -578,7 +578,7 @@ export default function Counter() {
                     {!o.fulfillment && (!o.evotor_cloud || o.payment_timing === 'before' || col.key === 'ready') &&
                       !o.paid_at && !o.payment_pending && (o.status === "open" || o.status === "unpaid") &&
                       (o.evotor_cloud || cloudSelected
-                        ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} />
+                        ? <EvotorCloudOrder orderId={o.id} status={cloudOrders} amount={o.payable} sent={o.evotor_receipt_sent} />
                         : site?.evotor_lan && <EvotorLanOrder orderId={o.id} />)}
                     {col.key === "unpaid" && !o.fulfillment && o.evotor_cloud && <p className="muted sm mt-2">После оплаты на кассе заказ появится в «Новых». Пока подтверждение не пришло, повторно оплачивать не нужно.</p>}
                     {col.key === "unpaid" && o.fulfillment && <p className="muted sm mt-2">Ждём онлайн-оплату гостя.</p>}

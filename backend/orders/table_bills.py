@@ -75,6 +75,13 @@ def prepare_bill(data, committed, sync_times, *, direct=False):
         served = [getattr(o, prefix + "_served_at") for o in participants]
         if any(served) and not all(served):
             raise BillConflict("Часть блюд ещё не подана. Завершите подачу или рассчитайте заказы отдельно.")
+        # У счетов предыдущей версии отметка могла сохраниться только на станции.
+        # Переносим её и на строки, остающиеся у других гостей.
+        for source, at in zip(participants, served):
+            if at:
+                ids = [i.pk for i in source.items.all() if i.station == station and not i.served_at]
+                if ids:
+                    OrderItem.objects.filter(pk__in=ids).update(served_at=at)
         setattr(target, prefix + "_served_at", max(served) if served and all(served) else None)
     OrderItem.objects.filter(pk__in=[i.pk for i in selected]).update(order=target)
     target.save(update_fields=["food_served_at", "drinks_served_at"])

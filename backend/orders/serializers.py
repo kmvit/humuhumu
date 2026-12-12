@@ -39,7 +39,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
         fields = (
             "id", "variant", "water_gtin", "variant_label", "product", "product_name",
             "station", "status", "guest", "quantity", "unit_price", "subtotal",
-            "modifiers", "options_text",
+            "modifiers", "options_text", "served_at",
         )
         read_only_fields = ("unit_price",)
 

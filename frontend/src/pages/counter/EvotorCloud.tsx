@@ -1,53 +1,110 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { post } from '../../api';
 export type CloudSettings = { device_id: string; tax: string; revision: number; payment_timing: 'before' | 'after'; venue_id?: string; venue_name?: string; venue_host?: string };
 type Command = { id: string; state: string; payload: string | null; result: { status: string; message: string } | null; synced: number; sync_error: string | null };
 type Refund = { receipt: string; result: string; synced: number; sync_error: string | null };
 type Status = { connected?: boolean; refunds?: Refund[]; devices: { id: string; active: number; seen: number | null }[]; commands: Command[] };
-export function useCloudOrders(enabled: boolean, onPaid: () => void) {
+function indexCommands(commands: Command[]) {
+  const index = new Map<number, Command>();
+  for (const command of commands) {
+    if (!command.payload) continue;
+    try {
+      const id = JSON.parse(command.payload).order_id;
+      if (Number.isInteger(id) && !index.has(id)) index.set(id, command);
+    } catch { /* Пропускаем служебные команды без заказа. */ }
+  }
+  return index;
+}
+
+export function useCloudOrders(enabled: boolean, onChange: () => void) {
   const [status, setStatus] = useState<Status>({ devices: [], commands: [] });
-  const callback = useRef(onPaid); callback.current = onPaid;
-  const paid = useRef(new Set<string>());
+  const [available, setAvailable] = useState(false);
+  const callback = useRef(onChange);
+  callback.current = onChange;
+  const previous = useRef('');
+  const revision = useRef(0);
+  const refresh = useCallback(async () => {
+    const current = ++revision.current;
+    try {
+      const next = await post<Status>('/evotor-cloud/admin/status/', {});
+      if (current !== revision.current) return;
+      const signature = JSON.stringify([
+        next.commands.map(c => [c.id, c.state, c.synced]),
+        next.refunds?.map(r => [r.receipt, r.synced]),
+      ]);
+      setStatus(next);
+      setAvailable(true);
+      if (signature !== previous.current) callback.current();
+      previous.current = signature;
+    } catch {
+      if (current === revision.current) setAvailable(false);
+    }
+  }, []);
   useEffect(() => {
     if (!enabled) return;
     let disposed = false;
     let timer: number;
     async function tick() {
-      try {
-        const next = await post<Status>('/evotor-cloud/admin/status/', {});
-        if (!disposed) {
-          setStatus(next);
-          for (const r of next.refunds || []) if (r.synced && !paid.current.has(`refund:${r.receipt}`)) {
-            paid.current.add(`refund:${r.receipt}`); callback.current();
-          }
-          for (const c of next.commands) if (c.state === 'receipt_paid' && c.synced && !paid.current.has(c.id)) {
-            paid.current.add(c.id); callback.current();
-          }
-        }
-      } catch { /* Sending reports connection and authentication errors. */ }
-      finally { if (!disposed) timer = window.setTimeout(tick, 3000); }
+      await refresh();
+      if (!disposed) timer = window.setTimeout(tick, 3000);
     }
     void tick();
-    return () => { disposed = true; window.clearTimeout(timer); };
-  }, [enabled]);
-  return status;
+    return () => { disposed = true; revision.current++; window.clearTimeout(timer); };
+  }, [enabled, refresh]);
+  return { ...status, byOrder: indexCommands(status.commands), available, refresh };
 }
-export function EvotorCloudOrder({ orderId, status }: { orderId: number; status: Status }) {
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  const command = status.commands.find(c => {
-    try { return c.payload && JSON.parse(c.payload).order_id === orderId; } catch { return false; }
-  });
-  async function send() {
-    setBusy(true);
-    try {
-      await post('/evotor-cloud/admin/order/', { order_id: orderId, ...(command?.state === 'receipt_cleared' ? { retry_of: command.id } : {}) });
-      setMessage('Заказ в очереди. Ожидаю кассу.');
-    } catch (e) { setMessage(e instanceof Error ? e.message : 'Не удалось передать заказ'); }
-    finally { setBusy(false); }
+
+type CloudOrders = ReturnType<typeof useCloudOrders>;
+
+export function onRegister(status: CloudOrders, order: { id: number; evotor_receipt_sent?: boolean }) {
+  const command = status.byOrder.get(order.id);
+  return !!order.evotor_receipt_sent || (!!command && command.state !== 'cancelled');
+}
+
+function progressText(command: Command) {
+  if (command.sync_error) return `Нужна сверка: ${command.sync_error}`;
+  switch (command.state) {
+    case 'queued': return 'В очереди на кассе';
+    case 'received': return 'Принят кассиром';
+    case 'receipt_opened': return 'Чек открыт. Ожидаем оплату на кассе';
+    case 'receipt_paid': return command.synced ? 'Оплачено' : 'Проверяем оплату';
+    case 'receipt_cleared': return command.synced ? 'Неоплаченный чек удалён' : 'Проверяем удаление чека';
+    case 'expired': return 'Касса не получила счёт. Проверьте передачу';
+    case 'cancelled': return 'Передача отменена';
+    default: return command.result?.message || 'Проверьте состояние чека на кассе';
   }
-  const progress = command?.sync_error ? `Нужна сверка: ${command.sync_error}` : (command?.result?.status === 'receipt_opened' ? 'Ожидает оплаты на кассе' : command?.result?.status === 'receipt_cleared' ? 'Чек удалён на кассе. Нажмите «Оплатить заново».' : command?.result?.message) || ({ queued: 'Заказ в очереди', received: 'Касса получила заказ', expired: 'Касса не получила заказ за минуту. Требуется проверка передачи.', cancelled: 'Передача отменена' } as Record<string, string>)[command?.state || ''];
-  return <div className="mt-2"><button className="btn sm block ghost" disabled={busy} onClick={send}>{busy ? 'Подготовка…' : command?.state === 'receipt_cleared' ? 'Оплатить заново' : 'Оплатить'}</button>{(message || progress) && <p className="sm" role="status">{busy ? message : progress || message}</p>}</div>;
+}
+
+export function EvotorCloudOrder({ orderId, status, amount, sent }: {
+  orderId: number; status: CloudOrders; amount: string; sent?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const command = status.byOrder.get(orderId);
+  const retry = command?.state === 'receipt_cleared' && !!command.synced && !command.sync_error;
+  const canSend = status.available && (retry || (!sent && (!command || command.state === 'cancelled')));
+  async function send() {
+    if (!canSend || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await post('/evotor-cloud/admin/order/', { order_id: orderId, ...(retry ? { retry_of: command?.id } : {}) });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Не удалось передать заказ');
+    } finally {
+      await status.refresh();
+      setBusy(false);
+    }
+  }
+  const progress = !status.available ? 'Проверяем связь с кассой…'
+    : command ? progressText(command) : sent ? 'Обновляем статус счёта…' : '';
+  return <div className="mt-2">
+    {canSend && <button className="btn sm block ghost" disabled={busy} onClick={send}>
+      {busy ? 'Отправляем…' : `${retry ? 'Повторно на кассу' : 'На кассу'} · ${Number(amount).toLocaleString('ru')} ₽`}
+    </button>}
+    {progress && <p className="sm" role="status">{progress}</p>}
+    {error && !command && <p className="error sm" role="alert">{error}</p>}
+  </div>;
 }
 
 export function EvotorRefunds({ status }: { status: Status }) {
