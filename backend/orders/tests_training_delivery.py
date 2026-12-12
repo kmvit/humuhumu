@@ -14,6 +14,8 @@ from .models import Order, TrainingDelivery, YandexDispatch
 @override_settings(ALLOWED_HOSTS=[DEMO_HOST, "testserver"])
 class TrainingDeliveryTests(APITestCase):
     def test_isolated_checkout_and_staff_actions(self):
+        # Учебная доставка и демонстрация курьера используют общий лимит запросов.
+        self.client.defaults["REMOTE_ADDR"] = "192.0.2.37"
         org = Organization.objects.first() or Organization.objects.create(name="Компас", slug="kompas")
         org.domain = DEMO_HOST
         org.save()
