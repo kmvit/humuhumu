@@ -7,6 +7,8 @@
 """
 from decimal import Decimal
 
+from django.utils import timezone
+
 from core.models import SiteSettings
 from loyalty.services import enroll
 from orders.models import Order
@@ -142,7 +144,7 @@ class KassaPaidTests(KassaBase):
     def test_journal_shows_who_confirmed(self):
         order = self.create()
         self.paid(order, "cash")
-        rows = day_journal(Order.objects.get(pk=order.pk).created_at.date())["rows"]
+        rows = day_journal(timezone.localdate(Order.objects.get(pk=order.pk).created_at))["rows"]
         row = next(r for r in rows if r["order"] == order.pk)
         self.assertEqual(row["confirmed_by"], "Вика")
         self.assertEqual(row["status"], Payment.Status.SUCCEEDED)

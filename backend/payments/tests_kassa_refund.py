@@ -10,6 +10,7 @@ from decimal import Decimal
 from unittest import mock
 
 import httpx
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from orders.models import Order
@@ -216,7 +217,7 @@ class CardRefundTests(KassaRefundBase):
     def test_journal_counts_only_finished_refund(self):
         order = self.paid_order(pay_type=1)
         self.refund(order)
-        totals = day_journal(order.created_at.date())["totals"]
+        totals = day_journal(timezone.localdate(order.created_at))["totals"]
         self.assertEqual(totals["refunds"], Decimal("0"))
 
 

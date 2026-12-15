@@ -400,6 +400,17 @@ class OrderItem(TenantModel):
     # номер гостя для раздельного счёта; пусто = общий заказ
     guest = models.PositiveSmallIntegerField("Гость", null=True, blank=True)
     served_at = models.DateTimeField("Подано", null=True, blank=True, editable=False)
+    # До округления: 3 знака количества × 6 знаков закупочной цены.
+    portion_cost = models.DecimalField(
+        "Себестоимость порции", max_digits=28, decimal_places=9, null=True, editable=False,
+    )
+    cost_source = models.CharField(
+        "Источник себестоимости", max_length=10, null=True, editable=False,
+        choices=[("fixed", "Зафиксирована"), ("estimated", "Восстановлена"), ("missing", "Нет данных")],
+    )
+    # Количества на порцию после применения опций. Старые продажи
+    # не имеют снимка, для них остаётся прежний расчёт по техкарте.
+    stock_recipe = models.JSONField("Состав порции", null=True, editable=False)
     # Когда по тех карте блюда списали ингредиенты со склада. Проставляется
     # один раз — при первом переводе позиции в «готово» (см. inventory.services).
     stock_written_off_at = models.DateTimeField(

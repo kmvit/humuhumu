@@ -4,11 +4,12 @@ from __future__ import annotations
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from catalog.models import ModifierEffect
 
+from .costing import batch_composition, composition, portion_cost
 from .models import (
     PurchaseLine,
     PurchaseList,
@@ -49,64 +50,63 @@ def last_unit_costs(item_ids) -> dict[int, Decimal]:
     """{id товара: последняя известная цена за базовую единицу} по приходам."""
     rows = (
         ReceiptItem.objects.filter(item_id__in=list(item_ids), unit_cost__isnull=False)
-        .order_by("item_id", "-receipt__created_at", "-id")
+        .order_by("item_id", "-receipt__created_at", "-id").distinct("item_id")
         .values("item_id", "unit_cost")
     )
-    costs: dict[int, Decimal] = {}
-    for row in rows:
-        costs.setdefault(row["item_id"], row["unit_cost"])
-    return costs
+    return {row["item_id"]: row["unit_cost"] for row in rows}
+
+
+def _ingredients(order_item):
+    recipe = {line.item_id: line for line in RecipeItem.objects.filter(
+        variant_id=order_item.variant_id
+    ).select_related("item")}
+    effects = list(ModifierEffect.objects.filter(
+        modifier__orderitemmodifier__order_item=order_item
+    ).select_related("item", "replacement"))
+    goods = {key: line.item for key, line in recipe.items()}
+    for effect in effects:
+        goods[effect.item_id] = effect.item
+        if effect.replacement_id:
+            goods[effect.replacement_id] = effect.replacement
+    amounts = composition({key: line.quantity for key, line in recipe.items()}, effects)
+    return recipe, {key: (goods[key], qty) for key, qty in amounts.items()}
 
 
 def portion_consumption(order_item) -> dict[int, tuple[StockItem, Decimal]]:
-    """Расход на ОДНУ порцию позиции: тех карта варианта плюс опции.
+    """Расход на одну порцию с учётом выбранных опций."""
+    return _ingredients(order_item)[1]
 
-    Считается в три шага, и порядок важен:
 
-    1. состав проданного объёма — тех карта варианта;
-    2. «заменить» и «убрать» правят уже набранный состав. Количество они
-       берут отсюда же, а не из себя: «на овсяном» верно и для 0,33, и для
-       0,7, и переживёт правку рецепта;
-    3. «добавить» прибавляет своё фиксированное количество — «+ шот
-       эспрессо» это 18 г зерна независимо от объёма напитка.
+def _freeze_costs(pending, items, recipes, amounts):
+    prices = last_unit_costs({key for portion in amounts.values() for key in portion})
+    for item in items:
+        item.portion_cost = portion_cost(recipes[item.variant_id], amounts[item.pk], prices)
+        item.cost_source = "fixed" if item.portion_cost is not None else "missing"
+        item.stock_recipe = {str(k): str(v) for k, v in amounts[item.pk].items()} if recipes[item.variant_id] else None
+    # При одновременной оплате и готовности побеждает первая запись.
+    pending.bulk_update(items, ["portion_cost", "cost_source", "stock_recipe"])
 
-    Возвращает {id товара: (товар, количество)}.
-    """
-    из_карты = {
-        line.item_id: (line.item, line.quantity)
-        for line in RecipeItem.objects.filter(
-            variant_id=order_item.variant_id
-        ).select_related("item")
-    }
 
-    effects = list(
-        ModifierEffect.objects.filter(
-            modifier__orderitemmodifier__order_item=order_item
-        ).select_related("item", "replacement")
-    )
+def freeze_order_costs(order):
+    """Предоплата и продажи без перевода кухни в «готово»."""
+    pending = order.items.filter(cost_source__isnull=True)
+    items = list(pending)
+    if items:
+        recipes, amounts = batch_composition(items, RecipeItem.objects, ModifierEffect.objects)
+        _freeze_costs(pending, items, recipes, amounts)
 
-    # сначала замены и снятия — они опираются на состав из карты
-    for effect in effects:
-        if effect.kind == ModifierEffect.Kind.REMOVE:
-            из_карты.pop(effect.item_id, None)
-        elif effect.kind == ModifierEffect.Kind.SWAP:
-            было = из_карты.pop(effect.item_id, None)
-            if было is None:
-                # в карте этого объёма товара нет — заменять нечего, и
-                # подставлять замену «из воздуха» нельзя: списали бы то,
-                # чего в напитке не было
-                continue
-            _, qty = было
-            item, prev = из_карты.get(effect.replacement_id, (effect.replacement, Decimal("0")))
-            из_карты[effect.replacement_id] = (item, prev + qty)
 
-    for effect in effects:
-        if effect.kind != ModifierEffect.Kind.ADD:
-            continue
-        item, prev = из_карты.get(effect.item_id, (effect.item, Decimal("0")))
-        из_карты[effect.item_id] = (item, prev + effect.quantity)
+def _saved_ingredients(item):
+    amounts = {int(key): Decimal(value) for key, value in item.stock_recipe.items()}
+    return {pk: (stock, amounts[pk]) for pk, stock in StockItem.objects.in_bulk(amounts).items()}
 
-    return из_карты
+
+def _lock_stock_state(item):
+    stored = type(item).objects.select_for_update().only(
+        "stock_written_off_at", "stock_recipe", "cost_source", "portion_cost"
+    ).get(pk=item.pk)
+    for field in ("stock_written_off_at", "stock_recipe", "cost_source", "portion_cost"):
+        setattr(item, field, getattr(stored, field))
 
 
 @transaction.atomic
@@ -118,6 +118,7 @@ def write_off_order_item(order_item, user=None) -> list[StockItem]:
     блокировать кухню из-за расхождений в учёте нельзя. Возвращает товары,
     которых не хватило.
     """
+    _lock_stock_state(order_item)
     if order_item.stock_written_off_at:
         return []
     # По возвращённому заказу больше ничего не списываем: если продукты
@@ -132,7 +133,23 @@ def write_off_order_item(order_item, user=None) -> list[StockItem]:
         comment += f" ({options})"
     short: list[StockItem] = []
 
-    for item, per_portion in portion_consumption(order_item).values():
+    if order_item.stock_recipe is not None:
+        ingredients = _saved_ingredients(order_item)
+        recipe = order_item.stock_recipe
+    else:
+        recipe, ingredients = _ingredients(order_item)
+    # Если при предоплате не хватало данных, используем состав и цены
+    # первого фактического списания. Готовую оценку не переписываем.
+    pending = Q(cost_source__isnull=True)
+    if order_item.order.status == order_item.order.Status.OPEN:
+        pending |= Q(cost_source="missing", stock_written_off_at__isnull=True)
+    if order_item.cost_source in (None, "missing"):
+        amounts = {key: qty for key, (_, qty) in ingredients.items()}
+        _freeze_costs(
+            type(order_item).objects.filter(pending), [order_item],
+            {order_item.variant_id: recipe}, {order_item.pk: amounts},
+        )
+    for item, per_portion in ingredients.values():
         need = per_portion * order_item.quantity
         if not need:
             continue
@@ -142,14 +159,16 @@ def write_off_order_item(order_item, user=None) -> list[StockItem]:
             -need, StockMovement.Kind.SALE, user=user, comment=comment
         )
 
+    order_item.stock_recipe = {str(pk): str(qty) for pk, (_, qty) in ingredients.items()}
     order_item.stock_written_off_at = timezone.now()
-    order_item.save(update_fields=["stock_written_off_at"])
+    order_item.save(update_fields=["stock_written_off_at", "stock_recipe"])
     return short
 
 
 @transaction.atomic
 def return_order_item(order_item, user=None) -> None:
     """Вернуть на склад то, что списали за позицию (позицию убрали из заказа)."""
+    _lock_stock_state(order_item)
     if not order_item.stock_written_off_at:
         return
 
@@ -158,8 +177,9 @@ def return_order_item(order_item, user=None) -> None:
     if options:
         comment += f" ({options})"
 
-    # Возвращаем ровно то, что списали: тот же расчёт с теми же опциями.
-    for item, per_portion in portion_consumption(order_item).values():
+    ingredients = (_saved_ingredients(order_item) if order_item.stock_recipe is not None
+                   else portion_consumption(order_item))
+    for item, per_portion in ingredients.values():
         if not per_portion:
             continue
         item.apply_movement(

@@ -1076,7 +1076,7 @@ class RefundTests(APITestCase):
 
         self.refund()
 
-        self.assertEqual(day_revenue(yesterday.date()), Decimal("320.00"))
+        self.assertEqual(day_revenue(timezone.localdate(yesterday)), Decimal("320.00"))
         self.assertEqual(day_revenue(timezone.localdate()), Decimal("-320.00"))
 
     def test_refund_with_bonuses_leaves_no_revenue(self):

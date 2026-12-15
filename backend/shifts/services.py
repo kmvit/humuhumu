@@ -41,6 +41,15 @@ def user_name(user) -> str:
     return full or user.username
 
 
+def _sales(first, last):
+    return Order.objects.filter(
+        Q(fulfillment__checkout_id__isnull=True, closed_at__date__range=(first, last),
+          status__in=(Order.Status.PAID, Order.Status.REFUNDED))
+        | Q(fulfillment__checkout_id__isnull=False, paid_at__date__range=(first, last),
+            status__in=(Order.Status.OPEN, Order.Status.PAID, Order.Status.REFUNDED))
+    )
+
+
 def day_revenue(day, penalty_table: str = "") -> Decimal:
     """Выручка дня — закрытые счета, оплата внешних заказов и возвраты дня.
 
@@ -49,12 +58,7 @@ def day_revenue(day, penalty_table: str = "") -> Decimal:
     вчерашняя выручка (и посчитанная по ней зарплата) менялась бы задним
     числом каждый раз, когда сегодня кому-то вернули деньги.
     """
-    sold = Order.objects.filter(
-        Q(fulfillment__checkout_id__isnull=True, closed_at__date=day,
-          status__in=(Order.Status.PAID, Order.Status.REFUNDED))
-        | Q(fulfillment__checkout_id__isnull=False, paid_at__date=day,
-            status__in=(Order.Status.OPEN, Order.Status.PAID, Order.Status.REFUNDED))
-    )
+    sold = _sales(day, day)
     # Вычитаем чек возвращённого заказа, а не сумму платежа возврата: выручка
     # смены считается по чеку вместе с бонусами, а платёж — только деньгами.
     # Иначе при оплате частью бонусами возврат оставлял бы их в выручке дня.
@@ -582,7 +586,43 @@ def remove_member(user, day):
     return shift
 
 
-def shift_report(shift=None, day=None) -> dict:
+def payout_reports(shifts):
+    """Только начисления для P&L. Общие суммы читаем за весь период сразу."""
+    from collections import defaultdict
+    from django.db.models import Case, F, When
+    from django.db.models.functions import TruncDate
+
+    shifts = list(shifts)
+    if not shifts:
+        return
+    tables = {s.date: s.penalty_table for s in shifts}
+    first, last = min(tables), max(tables)
+    totals, penalties = defaultdict(Decimal), defaultdict(Decimal)
+    sold = _sales(first, last).annotate(day=TruncDate(Case(
+        When(fulfillment__checkout_id__isnull=False, then=F("paid_at")), default=F("closed_at")
+    )))
+    refunded = Order.objects.filter(
+        status=Order.Status.REFUNDED, refunded_at__date__range=(first, last)
+    ).annotate(day=TruncDate("refunded_at"))
+    for query, sign in ((sold, 1), (refunded, -1)):
+        for row in query.values("day", "table").annotate(amount=Sum("total")).order_by():
+            excluded = tables.get(row["day"])
+            if not excluded or row["table"] != excluded:
+                totals[row["day"]] += sign * row["amount"]
+    gifts = Order.objects.filter(
+        created_at__date__range=(first, last), table__in=set(tables.values()) - {""}
+    ).exclude(status__in=[Order.Status.CANCELLED, Order.Status.MERGED])
+    for row in gifts.annotate(day=TruncDate("created_at")).values("day", "table").annotate(
+        amount=Sum("total")
+    ).order_by():
+        if tables.get(row["day"]) == row["table"]:
+            penalties[row["day"]] += row["amount"]
+    for shift in shifts:
+        if shift.members.all():
+            yield shift, shift_report(shift, payout_inputs=(money(totals[shift.date]), money(penalties[shift.date])))
+
+
+def shift_report(shift=None, day=None, *, payout_inputs=None) -> dict:
     """Смена + деньги. Без смены (никто ещё не отметился) — пустой состав и
     текущие параметры оплаты, выручку дня всё равно показываем."""
     if shift is not None:
@@ -605,9 +645,13 @@ def shift_report(shift=None, day=None) -> dict:
         members = []
 
     even = scheme == Scheme.EVEN
-    revenue = day_revenue(day, penalty_table)
-    penalty = day_penalty(day, penalty_table)
-    by_performer = performer_stats(day, penalty_table)
+    if payout_inputs is None:
+        revenue = day_revenue(day, penalty_table)
+        penalty = day_penalty(day, penalty_table)
+        by_performer = performer_stats(day, penalty_table)
+    else:
+        revenue, penalty = payout_inputs
+        by_performer = {}  # статистика исполнителей не участвует в начислениях
     # Выручка дня уходит в минус, когда сегодня вернули вчерашний заказ.
     # Бонус тогда просто ноль: вычитать его из ставки значило бы заставить
     # сегодняшних людей платить за чужую продажу (решение владельца).

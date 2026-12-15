@@ -209,6 +209,10 @@ LICENSE_URL = os.getenv("LICENSE_URL", "https://hub.padacha.ru/api/license/")
 from celery.schedules import crontab  # noqa: E402
 
 CELERY_BEAT_SCHEDULE = {
+    "schedule-expenses": {
+        "task": "finance.tasks.schedule_expenses",
+        "schedule": crontab(minute=10),
+    },
     # Доводка онлайн-оплат: уведомление банка может не прийти вовсе (в
     # кабинете не прописан адрес) или потеряться, и тогда опрос —
     # единственный способ узнать, что гость заплатил. Пять минут — это

@@ -145,6 +145,83 @@ class CrossTenantApiTests(TestCase):
                 # своё при этом на месте — иначе тест «проходит» на пустоте
                 self.assertIn(self.data_a[key].pk, ids, f"{url} не показал своё")
 
+    def test_payment_calendar_cannot_expose_or_reschedule_foreign_items(self):
+        from finance.models import ExpectedReceipt, PayrollPlan, SupplierBill
+
+        url = "/api/finance/calendar/"
+        today = timezone.localdate()
+        with organization_context(self.b):
+            foreign = self.data_b["expense"]
+            foreign.planned = True
+            foreign.save(update_fields=["planned"])
+            receipt = ExpectedReceipt.objects.create(title="Секретный заказ", date=today, amount=150)
+            PayrollPlan.objects.create(period=today.replace(day=1), due=today, estimate=250)
+            bill = SupplierBill.objects.create(date=today, supplier="Чужая поставка", amount=100)
+        result = self.client.get(url, **self.auth)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.data["income"], "0.00")
+        self.assertEqual(result.data["outgoing"], "0.00")
+        self.assertEqual(result.data["undated"], [])
+        for kind, obj in (("supplier", bill), ("expense", foreign)):
+            response = self.client.post(url + "deadline/", {
+                "kind": kind, "id": obj.pk, "date": today,
+            }, format="json", **self.auth)
+            self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.client.delete(f"{url}{receipt.pk}/", **self.auth).status_code, 404)
+
+    def test_money_book_and_supplier_documents_are_isolated(self):
+        from uuid import uuid4
+        from finance.models import MoneyAccount, MoneyMovement, SupplierBill
+
+        url = "/api/finance/money/"
+        with organization_context(self.b):
+            MoneyAccount.objects.create(name="Чужой банк")
+            op = MoneyMovement.objects.create(
+                date=timezone.localdate(), kind="deposit", destination="Чужой банк",
+                amount=100, request_id=uuid4(), actor="Владелец",
+            )
+            bill = SupplierBill.objects.create(
+                supplier="Поставщик Б", amount=100, date=timezone.localdate(), actor="Владелец",
+            )
+            receipt = Receipt.objects.create(supplier="Поставщик Б")
+        data = self.client.get(url, **self.auth)
+        self.assertEqual(data.status_code, 200)
+        self.assertNotIn("Чужой банк", data.content.decode())
+        self.assertNotIn("Поставщик Б", self.client.get(url + "suppliers/", **self.auth).content.decode())
+        self.assertEqual(self.client.post(f"{url}{op.pk}/void/", **self.auth).status_code, 404)
+        self.assertEqual(self.client.post(f"{url}bills/{bill.pk}/cancel/", **self.auth).status_code, 404)
+        self.assertEqual(self.client.post(url + "bill/", {
+            "date": timezone.localdate(), "amount": 100, "supplier": "Пекарня", "receipt": receipt.pk,
+        }, format="json", **self.auth).status_code, 404)
+        self.assertEqual(self.client.post(url, {
+            "kind": "supplier", "amount": 100, "date": timezone.localdate(), "request_id": str(uuid4()),
+            "source": "Касса", "bill": bill.pk,
+        }, format="json", **self.auth).status_code, 404)
+
+    def test_expenses_documents_history_and_recurrences_are_private(self):
+        from finance.models import ExpenseDocument, ExpenseRule
+        from finance.expenses import record
+
+        url = "/api/finance/expenses/"
+        foreign = self.data_b["expense"]
+        with organization_context(self.b):
+            ExpenseDocument.objects.create(expense=foreign, name="private.pdf", content=b"secret")
+            record(foreign, None, "create")
+            rule = ExpenseRule.objects.create(
+                start=foreign.date, next_date=foreign.date, amount=foreign.amount,
+                category=foreign.category, frequency="month", counterparty="Private counterparty",
+            )
+        self.assertEqual(self.client.get(f"{url}{foreign.pk}/document/", **self.auth).status_code, 404)
+        self.assertEqual(self.client.get(url+"history/", **self.auth).data["rows"], [])
+        self.assertEqual(self.client.get(url, **self.auth).data["rules"], [])
+        self.assertEqual(self.client.post(f"{url}rules/{rule.pk}/stop/", **self.auth).status_code, 404)
+        self.assertEqual(self.client.post(url, {
+            "date": foreign.date, "category": foreign.category_id, "amount": "500",
+        }, format="json", **self.auth).status_code, 400)
+        self.assertEqual(self.client.post("/api/finance/expense-categories/", {
+            "name": "Подстатья", "parent": foreign.category_id,
+        }, format="json", **self.auth).status_code, 400)
+
     def test_foreign_object_is_not_reachable_by_id(self):
         for url, key, _ in RESOURCES:
             with self.subTest(url=url):
@@ -859,6 +936,8 @@ class ReportsIsolationTests(TestCase):
 
     def test_profit_report_counts_own_money_only(self):
         self._clean("/api/finance/payroll/report/")
+        self._clean("/api/finance/payroll/overview/", {"analysis": "1"})
+        self._clean("/api/finance/outlook/")
 
     def test_payroll_days_of_foreign_employee_are_empty(self):
         """Расшифровку просят по id работника — чужой id не должен ничего
@@ -971,11 +1050,9 @@ class AdminFullIsolationTests(TestCase):
         from django.contrib.auth.models import AnonymousUser
         from django.test import RequestFactory
 
-        from core.tenancy import set_current_organization
-
         request = RequestFactory().get("/admin/", HTTP_HOST=self.HOST)
         request.user = self.root
-        set_current_organization(self.a)
+        self.enterContext(organization_context(self.a))
 
         for label, model, model_admin in self._tenant_admins():
             with self.subTest(model=label):

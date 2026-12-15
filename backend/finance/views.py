@@ -1,5 +1,11 @@
-"""API раздела «Финансы». Пока — ведомость по зарплате."""
-from datetime import date as date_cls
+"""API раздела «Финансы»."""
+from datetime import date as date_cls, timedelta
+
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError, RestrictedError
+from django.http import HttpResponse
+from django.utils.http import content_disposition_header
+from rest_framework.exceptions import NotFound, ValidationError
 
 from django.utils import timezone
 from django.db.models import Sum
@@ -10,11 +16,14 @@ from rest_framework.viewsets import ViewSet
 
 from users.models import User
 from core.plans import RequiresFinance
-from users.permissions import IsWarehouseOrAdmin
+from users.permissions import IsAdminRole, IsWarehouseOrAdmin
 
-from .models import Expense, ExpenseCategory, PayrollPayout
-from .serializers import ExpenseCategorySerializer, ExpenseSerializer
-from .services import money, month_bounds, parse_month, report, statement, user_days
+from .cashflow import accounts
+from .expenses import expenses, record, snapshot, start_rule
+from .models import Expense, ExpenseCategory, ExpenseChange, ExpenseDocument, ExpenseRule, PayrollPayout
+from .serializers import ExpenseCategorySerializer, ExpenseSerializer, RuleSerializer
+from .overview import periods
+from .services import money, month_bounds, parse_month, range_report, report, statement, user_days
 
 
 class PayrollViewSet(ViewSet):
@@ -48,6 +57,28 @@ class PayrollViewSet(ViewSet):
         """Отчёт о прибыли за месяц: выручка → себестоимость → ФОТ → расходы."""
         return Response(report(self._period(request)))
 
+    @action(detail=False, methods=["get"])
+    def overview(self, request):
+        params = request.query_params
+        today = timezone.localdate()
+        preset = params.get("period", "month")
+        try:
+            dates = [date_cls.fromisoformat(params.get(k, "")) for k in ("from", "to")] if preset == "custom" else []
+            current, previous = periods(today, preset, *dates)
+        except (ValueError, OverflowError):
+            return Response({"detail": "Укажите период до 3 660 дней включительно, без будущих дат."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        analysis = params.get("analysis") == "1"
+        if analysis and not IsAdminRole().has_permission(request, self):
+            self.permission_denied(request)
+        result = range_report(*current, detailed=not analysis, analysis=analysis)
+        comparison = range_report(*previous)
+        if analysis:
+            from .profitability import ratios
+            result["ratios"] = ratios(result)
+            comparison["ratios"] = ratios(comparison)
+        return Response({"today": today.isoformat(), "current": result, "previous": comparison})
+
     @action(detail=False, methods=["post"])
     def pay(self, request):
         """Отметить выплату. Сумма любая — аванс и расчёт идут отдельными строками."""
@@ -65,7 +96,11 @@ class PayrollViewSet(ViewSet):
                             status=status.HTTP_400_BAD_REQUEST)
 
         period = self._period(request)
+        account = request.data.get("account", "")
+        if account and account not in accounts():
+            raise ValidationError("Выберите существующий счёт.")
         PayrollPayout.objects.create(
+            account=account or "",
             user_id=user_id,
             period=period,
             amount=amount,
@@ -102,53 +137,124 @@ class ExpenseCategoryViewSet(viewsets.ModelViewSet):
     pagination_class = None
 
 
+    def _save(self, serializer):
+        try:
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError:
+            raise ValidationError("Такая статья уже есть.")
+
+    perform_create = perform_update = _save
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except (ProtectedError, RestrictedError):
+            raise ValidationError("Статья используется. Перенесите её в архив.")
+
+
 class ExpenseViewSet(viewsets.ModelViewSet):
-    """Прочие расходы: аренда, коммуналка, реклама и прочее.
-
-    Список — за месяц (?month=YYYY-MM), с итогом и разбивкой по статьям,
-    чтобы не считать в голове.
-    """
-
     serializer_class = ExpenseSerializer
     permission_classes = [IsWarehouseOrAdmin, RequiresFinance]
     pagination_class = None
 
-    def _period(self):
-        return parse_month(self.request.query_params.get("month"), timezone.localdate())
-
     def get_queryset(self):
-        first, last = month_bounds(self._period())
-        return (
-            Expense.objects.filter(date__range=(first, last))
-            .select_related("category")
-            .order_by("-date", "-id")
-        )
+        qs = expenses()
+        if self.action in ("update", "partial_update", "destroy"):
+            return qs.select_for_update(of=("self",))
+        return qs
 
-    def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
+
+    @transaction.atomic
+    def _save(self, serializer):
+        data = serializer.validated_data
+        upload = data.pop("document", None)
+        remove = data.pop("remove_document", False)
+        frequency = data.pop("repeat", None)
+        before = snapshot(serializer.instance) if serializer.instance else None
+        item = serializer.save(**({} if before else {"created_by": self.request.user}))
+        if upload:
+            ExpenseDocument.objects.update_or_create(
+                expense=item, defaults={"name": upload.name, "content": upload.read()},
+            )
+            item.document_name = upload.name
+        elif remove:
+            ExpenseDocument.objects.filter(expense=item).delete()
+            item.document_name = None
+        if frequency:
+            start_rule(item, frequency)
+        action_name = "create" if not before else "update"
+        if before and (upload or remove):
+            action_name = "document"
+        record(item, self.request.user, action_name, before)
+
+    perform_create = perform_update = _save
+
+    def perform_destroy(self, instance):
+        record(instance, self.request.user, "delete", snapshot(instance))
+        instance.delete()
+
+    @action(detail=True, methods=["get"])
+    def document(self, request, pk=None):
+        try:
+            doc = ExpenseDocument.objects.get(expense=self.get_object())
+        except ExpenseDocument.DoesNotExist:
+            raise NotFound("Документ не найден.")
+        response = HttpResponse(bytes(doc.content), content_type="application/octet-stream")
+        response["Content-Disposition"] = content_disposition_header(True, doc.name)
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @action(detail=False, methods=["get"])
+    def history(self, request):
+        changes = ExpenseChange.objects.all()
+        try:
+            offset = max(0, int(request.query_params.get("offset", 0)))
+            if "expense" in request.query_params:
+                changes = changes.filter(expense_id=int(request.query_params["expense"]))
+        except ValueError:
+            raise ValidationError("Проверьте номер расхода и страницу.")
+        rows = list(changes.values("id", "expense_id", "actor", "changed_at", "action",
+                                   "before", "after")[offset:offset + 51])
+        return Response({"rows": rows[:50], "more": len(rows) > 50})
+
+    @action(detail=False, methods=["post"], url_path=r"rules/(?P<rule_id>[0-9]+)/stop")
+    @transaction.atomic
+    def stop(self, request, rule_id=None):
+        rule = ExpenseRule.objects.select_for_update().filter(pk=rule_id).first()
+        if not rule:
+            raise NotFound()
+        rule.next_date = None
+        rule.save(update_fields=["next_date"])
+        return Response(status=204)
 
     def list(self, request, *args, **kwargs):
-        qs = self.get_queryset()
+        today = timezone.localdate()
+        first, last = month_bounds(parse_month(request.query_params.get("month"), today))
+        rows = self.get_queryset().filter(date__range=(first, last)).order_by("-date", "-id")
+        paid = rows.filter(planned=False)
         by_category = [
-            {
-                "category": row["category"],
-                "name": row["category__name"],
-                "total": str(money(row["total"])),
-            }
-            for row in qs.values("category", "category__name")
-            .annotate(total=Sum("amount"))
-            .order_by("-total")
+            {"category": row["category"], "name": row["category__name"], "total": str(money(row["total"]))}
+            for row in paid.values("category", "category__name").annotate(total=Sum("amount")).order_by("-total")
         ]
-        total = sum((e.amount for e in qs), money(0))
-        period = self._period()
-        first, last = month_bounds(period)
-        return Response(
-            {
-                "period": first.isoformat(),
-                "from": first.isoformat(),
-                "to": last.isoformat(),
-                "rows": self.get_serializer(qs, many=True).data,
-                "by_category": by_category,
-                "total": str(money(total)),
-            }
-        )
+        upcoming = self.get_queryset().filter(planned=True, date__lte=today + timedelta(days=7)).order_by("date", "pk")
+        rules = ExpenseRule.objects.filter(next_date__isnull=False).select_related("category").order_by("next_date")
+        return Response({
+            "period": first.isoformat(), "from": first.isoformat(), "to": last.isoformat(),
+            "today": today.isoformat(), "rows": self.get_serializer(rows, many=True).data,
+            "by_category": by_category,
+            "total": str(money(sum(e.amount for e in rows if not e.planned))),
+            "planned_total": str(money(sum(e.amount for e in rows if e.planned))),
+            "upcoming": self.get_serializer(upcoming, many=True).data,
+            "rules": RuleSerializer(rules, many=True).data,
+            "accounts": accounts(),
+            "counterparties": Expense.objects.exclude(counterparty="").order_by("counterparty").values_list("counterparty", flat=True).distinct(),
+        })

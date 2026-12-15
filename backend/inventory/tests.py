@@ -646,6 +646,18 @@ class ModifierWriteOffTests(APITestCase):
         write_off_order_item(self._sell(self.small, [self.oat_mod]))
         self.assertEqual(self._left(self.oat), Decimal("10000.000"))
 
+    def test_return_uses_saved_recipe_after_edits_and_retries(self):
+        item = self._sell(self.big, [self.oat_mod, self.shot])
+        stale = OrderItem.objects.get(pk=item.pk)
+        write_off_order_item(item)
+        write_off_order_item(stale)
+        self.assertEqual(self._left(self.beans), Decimal("9964"))
+        RecipeItem.objects.filter(variant=self.big).update(quantity=1)
+        return_order_item(stale)
+        return_order_item(item)
+        for stock in (self.milk, self.oat, self.beans, self.syrup):
+            self.assertEqual(self._left(stock), Decimal("10000"), stock.name)
+
     def test_return_gives_back_exactly_what_was_taken(self):
         item = self._sell(self.big, [self.oat_mod, self.shot])
         write_off_order_item(item)

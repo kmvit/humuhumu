@@ -21,8 +21,12 @@ from django.utils import timezone
 
 from catalog.models import Category, Product, ProductVariant
 from core.models import SiteSettings
+from core.tenancy import current_organization, organization_context
 from core.demo_access import DEMO_PASSWORD
-from finance.models import Expense, ExpenseCategory, PayrollPayout
+from finance.models import (
+    Expense, ExpenseCategory, ExpenseChange, ExpenseRule, MoneyAccount,
+    MoneyMovement, PayrollPayout, SupplierBill, ExpectedReceipt, PayrollPlan, MonthlyTarget,
+)
 from inventory.models import (
     Receipt,
     ReceiptItem,
@@ -31,6 +35,7 @@ from inventory.models import (
     StockItem,
     StockMovement,
 )
+from inventory.services import freeze_order_costs
 from orders.models import Order, OrderItem, Table
 from payments.models import Payment
 from wallet.models import TokenPackage, TokenTransaction, Wallet
@@ -121,6 +126,10 @@ class Command(BaseCommand):
                 "Команда стирает данные и работает только на демо-стенде. "
                 "Установка без DEMO_STAND=1 — выходим."
             )
+        with organization_context(current_organization()):
+            self._seed()
+
+    def _seed(self):
         random.seed(20260901)  # одинаковый стенд после каждого сброса
         with transaction.atomic():
             self._wipe()
@@ -151,8 +160,16 @@ class Command(BaseCommand):
         Order.objects.all().delete()
         ShiftMember.objects.all().delete()
         Shift.objects.all().delete()
+        MonthlyTarget.objects.all().delete()
+        ExpectedReceipt.objects.all().delete()
+        PayrollPlan.objects.all().delete()
+        MoneyMovement.objects.all().delete()
+        SupplierBill.objects.all().delete()
+        MoneyAccount.objects.all().delete()
         PayrollPayout.objects.all().delete()
         Expense.objects.all().delete()
+        ExpenseRule.objects.all().delete()
+        ExpenseChange.objects.all().delete()
         StockMovement.objects.all().delete()
         ReceiptItem.objects.all().delete()
         Receipt.objects.all().delete()
@@ -304,6 +321,7 @@ class Command(BaseCommand):
                     )
                     total += v.price * qty
                 Order.objects.filter(pk=order.pk).update(total=total)
+                freeze_order_costs(order)
 
     def _expenses(self):
         """Постоянные расходы за прошлый месяц и за текущий.

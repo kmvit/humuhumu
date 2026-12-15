@@ -18,6 +18,9 @@ from catalog.views import (
 )
 from core import tablet
 from core.branding import app_icon, manifest
+from finance.calendar_views import CalendarViewSet
+from finance.outlook_views import OutlookViewSet
+from finance.money_views import MoneyViewSet
 from finance.views import ExpenseCategoryViewSet, ExpenseViewSet, PayrollViewSet
 from core.views import SiteSettingsView, item_removal_code, license_refresh, license_status
 from loyalty import views as loyalty_views
@@ -72,6 +75,9 @@ router.register("orders", OrderViewSet, basename="order")
 router.register("tables", TableViewSet, basename="table")
 router.register("shifts", ShiftViewSet, basename="shift")
 router.register("staff", StaffViewSet, basename="staff")
+router.register("finance/calendar", CalendarViewSet, basename="finance-calendar")
+router.register("finance/outlook", OutlookViewSet, basename="finance-outlook")
+router.register("finance/money", MoneyViewSet, basename="finance-money")
 router.register("finance/payroll", PayrollViewSet, basename="finance-payroll")
 router.register("finance/expenses", ExpenseViewSet, basename="finance-expense")
 router.register(

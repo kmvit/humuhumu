@@ -747,6 +747,8 @@ export interface ProfitReport {
   avg_check: string;
   cash: string;
   card: string;
+  online: string;
+  bonuses_spent: string;
   cogs: string;
   /** Списания со склада за месяц: заготовка не ушла, порча, персоналу. */
   write_offs: string;
@@ -761,21 +763,39 @@ export interface ProfitReport {
   profit: string;
   /** Закуп продуктов — справочно, в прибыли не участвует. */
   purchases: string;
-  /** Доля выручки, у которой известна себестоимость, %. */
+  /** Доля товарооборота с рассчитанной себестоимостью, %. */
   cost_coverage: number;
-  /** Пока себестоимость неполная, прибыль — оценка сверху, а не факт. */
+  costs: string;
+  taxes: string;
+  operating_expenses: string;
+  operating_profit: string;
+  profit_margin: number | null;
+  cost_estimated_lines: number;
+  cost_missing_lines: number;
   is_estimate: boolean;
 }
 
 /** Статья расходов заведения: аренда, коммуналка и прочее. */
 export interface ExpenseCategory {
+  parent: number | null;
+  monthly_limit: string | null;
+  is_tax: boolean;
   id: number;
   name: string;
   sort_order: number;
   is_active: boolean;
 }
 
+export type ExpenseKind = "fixed" | "variable" | "unknown";
+export type Repeat = "week" | "month" | "year";
 export interface Expense {
+  planned: boolean;
+  paid_on: string | null;
+  account: string;
+  kind: ExpenseKind;
+  counterparty: string;
+  document_name: string | null;
+  rule: number | null;
   id: number;
   date: string;
   category: number;
@@ -785,6 +805,16 @@ export interface Expense {
 }
 
 export interface Expenses {
+  today: string;
+  planned_total: string;
+  upcoming: Expense[];
+  accounts: string[];
+  counterparties: string[];
+  rules: (Pick<Expense,"id" | "category_name" | "amount" | "counterparty" | "comment" | "account" | "kind"> & {
+    frequency: Repeat;
+    start: string;
+    next_date: string;
+  })[];
   period: string;
   from: string;
   to: string;

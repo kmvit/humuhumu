@@ -207,6 +207,23 @@ class Command(BaseCommand):
         # переезжают установки СТАРШЕ тенантности, у них такого столбца
         # ещё не было.
         out["fields"]["organization"] = org.pk
+        # Журнал сохраняет id даже после удаления расхода. Касса хранит
+        # номера возвращённых строк внутри JSON, вне связей Django.
+        fields = out["fields"]
+        if model._meta.label_lower == "orders.orderitem" and fields.get("stock_recipe"):
+            fields["stock_recipe"] = {str(int(k) + offset): v for k, v in fields["stock_recipe"].items()}
+        if model._meta.label_lower == "finance.expensechange":
+            fields["expense_id"] += offset
+            for key in ("before", "after"):
+                if (fields.get(key) or {}).get("rule"):
+                    fields[key] = {**fields[key], "rule": fields[key]["rule"] + offset}
+        if model._meta.label_lower == "payments.payment":
+            meta = dict(fields.get("kassa_meta") or {})
+            for key in ("item_quantities", "evotor_stock_returned"):
+                if isinstance(meta.get(key), dict):
+                    meta[key] = {str(int(k) + offset): v for k, v in meta[key].items()}
+            if meta:
+                fields["kassa_meta"] = meta
 
         for field in model._meta.get_fields():
             if not getattr(field, "is_relation", False) or not field.concrete:

@@ -12,6 +12,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from orders.models import Order
+from inventory.services import freeze_order_costs
 from orders.services import start_order
 
 from .acquiring import AcquiringError, acquirers, get_acquirer
@@ -89,6 +90,7 @@ def record_manual_payment(order: Order, method: str, user=None) -> Order:
     order.closed_by = user
     order.closed_at = timezone.now()
     order.save(update_fields=["status", "paid_at", "pay_method", "closed_by", "closed_at"])
+    freeze_order_costs(order)
     accrue_bonuses(order)
     return order
 
@@ -429,6 +431,7 @@ def record_prepayment(order: Order, method: str, user=None) -> Order:
     )
     order.save(update_fields=["paid_at", "pay_method"])
     start_order(order)
+    freeze_order_costs(order)
     accrue_bonuses(order)
     logger.info(
         "Оплата на кассе: заказ %s, %s ₽, %s — пущен в работу",
@@ -893,6 +896,7 @@ def _apply_result_once(payment, success, fiscal_receipt, user=None, keep_open=Fa
                     "status", "paid_at", "pay_method", "fiscal_receipt",
                     "closed_by", "closed_at",
                 ])
+            freeze_order_costs(order)
             accrue_bonuses(order)
             # Заплатили одним путём — заказ, отправленный на кассу другим,
             # снимаем, чтобы кассир не взял деньги второй раз. После

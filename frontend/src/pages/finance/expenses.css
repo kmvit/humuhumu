@@ -1,0 +1,56 @@
+.ex-book { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; margin-top: 16px; font-variant-numeric: tabular-nums; }
+.ex-book h2 { font-size: 19px; margin: 0; }
+.ex-book small, .ex-form small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; line-height: 1.45; }
+.ex-book small.fin-bad { color: var(--danger); }
+.ex-book small.fin-good { color: var(--success); }
+.ex-book .card { overflow-wrap: anywhere; }
+.ex-overview { display: grid; grid-template-columns: 1fr 1fr auto; align-items: center; gap: 14px; }
+.ex-overview strong { display: block; font-size: clamp(19px,2.35vw,27px); margin-top: 5px; letter-spacing: -.025em; }
+.ex-bar, .ex-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ex-bar { justify-content: space-between; padding: 10px 0; }
+.ex-tools { gap: 8px 12px; }
+.ex-item { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px 16px; border-top: 1px solid var(--border); padding: 14px 0 6px; }
+.ex-item small { margin: 3px 0; }
+.ex-item > .ex-tools { grid-column: 1/-1; }
+.ex-value { text-align: right; }
+.ex-tools .icon-btn { margin-left: auto; width: 34px; height: 34px; color: var(--muted); }
+.ex-link { padding: 6px 0; color: var(--brand); background: transparent; border: 0; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.ex-link:hover { text-decoration: underline; }
+.ex-filters { display: grid; grid-template-columns: 1.3fr 1fr 1fr 1fr; gap: 8px; }
+.ex-filters .input { min-width: 0; }
+.ex-due summary, .ex-log summary { cursor: pointer; padding: 6px 0; }
+.ex-due summary { font-weight: 650; }
+.ex-due > .ex-bar, .ex-category, .ex-log details { border-top: 1px solid var(--border); padding: 12px 0; }
+.ex-due[open] summary { margin-bottom: 10px; }
+.ex-log details div { font-size: 14px; padding-block: 4px; }
+.ex-sub { margin-left: 22px; }
+.ex-sub b { font-weight: 500; }
+.ex-category progress { accent-color: var(--brand); height: 10px; width: min(240px,100%); }
+.ex-category:has(.fin-bad) progress { accent-color: var(--danger); }
+.ex-form { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; font-size: 14px; }
+.ex-form label { display: grid; gap: 6px; font-weight: 600; min-width: 0; }
+.ex-form label.ex-check { display: flex; align-items: center; overflow-wrap: anywhere; }
+.ex-check input { width: 18px; height: 18px; accent-color: var(--brand); flex-shrink: 0; }
+.ex-form .input { min-width: 0; font-size: 15px; padding: 9px 10px; }
+.ex-wide { grid-column: 1/-1; }
+.ex-switch { display: flex; padding: 4px; border-radius: var(--radius); background: var(--bg-2); }
+.ex-switch button { flex: 1; background: transparent; color: var(--muted); border: 0; font: inherit; font-weight: 600; padding: 10px; border-radius: var(--radius-sm); cursor: pointer; }
+.ex-switch button[aria-pressed=true] { background: var(--surface); color: var(--brand); box-shadow: var(--shadow); }
+@media (max-width: 760px) {
+  .ex-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ex-overview { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .ex-overview button { grid-column: 1/-1; }
+  .ex-book > .ex-tools { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+  .ex-book > .ex-tools button { justify-content: center; padding-inline: 4px; font-size: 13px; }
+  .ex-book .card { padding: 14px; }
+}
+@media (max-width: 510px) {
+  .ex-form { grid-template-columns: minmax(0,1fr); }
+  .ex-form .input { font-size: 16px; }
+  .ex-filters .input.sm { font-size: 13px; padding: 7px; }
+  .ex-book .ex-tools { gap: 6px 10px; }
+  .ex-item > .ex-tools .btn { width: 100%; }
+  .ex-item { font-size: 14px; }
+  .ex-item .ex-link { font-size: 13px; }
+  .ex-book .ex-overview strong { font-size: 17px; }
+}

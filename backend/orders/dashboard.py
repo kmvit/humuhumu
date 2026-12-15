@@ -85,11 +85,11 @@ def _refunded(penalty_table: str, start, end):
     )
 
 
-def totals(penalty_table: str, start, end) -> dict:
-    """Деньги окна: выручка, чеки, средний чек, разбивка по каналам, возвраты."""
+def payment_channels(orders):
+    """Одинаковая разбивка поступлений для сводки и отчёта о прибыли."""
     received = F("total") - F("bonus_spent")
-    rows = list(
-        _sold(penalty_table, start, end)
+    rows = (
+        orders
         .annotate(
             provider=Subquery(
                 Payment.objects.filter(
@@ -97,7 +97,7 @@ def totals(penalty_table: str, start, end) -> dict:
                     purpose=Payment.Purpose.ORDER,
                     status__in=(Payment.Status.SUCCEEDED, Payment.Status.REFUNDED),
                 )
-                .order_by("-created_at")
+                .order_by("-created_at", "-pk")
                 .values("provider")[:1]
             ),
             received=received,
@@ -105,7 +105,9 @@ def totals(penalty_table: str, start, end) -> dict:
         .values("received", "bonus_spent", "pay_method", "provider")
     )
     cash = card = online = bonuses = Decimal("0")
-    for r in rows:
+    checks = 0
+    for r in rows.iterator():
+        checks += 1
         amount = r["received"] or Decimal("0")
         bonuses += r["bonus_spent"] or Decimal("0")
         # карта онлайн и карта на кассе — разные деньги на разных счетах
@@ -115,10 +117,16 @@ def totals(penalty_table: str, start, end) -> dict:
             cash += amount
         else:
             card += amount
+    return cash, card, online, bonuses, checks
+
+
+def totals(penalty_table: str, start, end) -> dict:
+    """Деньги окна: выручка, чеки, средний чек, разбивка по каналам, возвраты."""
+    cash, card, online, bonuses, checks = payment_channels(_sold(penalty_table, start, end))
+    received = F("total") - F("bonus_spent")
     sales = cash + card + online
     refunds = _refunded(penalty_table, start, end).aggregate(s=Sum(received))["s"]
     refunds = _money(refunds)
-    checks = len(rows)
     return {
         "revenue": _money(sales - refunds),
         "sales": _money(sales),

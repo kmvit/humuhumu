@@ -269,6 +269,102 @@ class ExpenseTests(APITestCase):
         self.assertEqual(self.add(self.rent, "1000").status_code, 403)
 
 
+    def test_planned_is_excluded_until_payment_and_audit_survives_delete(self):
+        from .services import report
+
+        self.auth(self.manager)
+        url = "/api/finance/expenses/"
+        response = self.client.post(url, dict(date=self.today, category=self.rent.pk, amount="950.75",
+                                               planned=True, kind="fixed", account="Банк",
+                                               counterparty="Арендодатель"), format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(report(self.today)["expenses"], "0.00")
+        data = self.client.get(url).data
+        self.assertEqual(data["planned_total"], "950.75")
+        self.assertEqual(data["upcoming"][0]["id"], response.data["id"])
+        detail = f"{url}{response.data['id']}/"
+        self.assertEqual(self.client.patch(detail, {"planned": False}, format="json").status_code, 200)
+        self.assertEqual(report(self.today)["expenses"], "950.75")
+        self.client.patch(detail, {"amount": "1200"}, format="json")
+        self.assertEqual(report(self.today)["expenses"], "1200.00")
+        self.client.delete(detail)
+        history = self.client.get(url + "history/").data["rows"]
+        self.assertEqual([row["action"] for row in history], ["delete", "update", "update", "create"])
+        self.assertEqual(history[1]["before"]["amount"], "950.75")
+        self.assertEqual(history[0]["before"]["counterparty"], "Арендодатель")
+
+    def test_recurrence_is_idempotent_and_stop_preserves_existing(self):
+        from .tasks import schedule_expenses
+        from .models import ExpenseRule
+        from .expenses import generate
+
+        self.auth(self.manager)
+        url = "/api/finance/expenses/"
+        data = self.client.post(url, dict(date=self.today, category=self.rent.pk, amount="900",
+                                          repeat="month", kind="fixed"), format="json").data
+        self.assertEqual(Expense.objects.count(), 2)
+        generated = Expense.objects.get(planned=True)
+        self.assertEqual(generated.kind, "fixed")
+        self.assertEqual(schedule_expenses(), 0)
+        self.client.delete(f"{url}{generated.pk}/")
+        self.assertEqual(schedule_expenses(), 0)
+        rule = ExpenseRule.objects.get()
+        self.assertEqual(generate(rule.pk, rule.next_date), 1)
+        self.assertEqual(self.client.post(f"{url}rules/{data['rule']}/stop/").status_code, 204)
+        self.assertEqual(generate(rule.pk, self.today + timedelta(days=500)), 0)
+        self.assertEqual(Expense.objects.count(), 2)
+
+    def test_short_month_does_not_move_original_day(self):
+        from datetime import date
+        from .expenses import following
+        jan = date(2024, 1, 31)
+        feb = following(jan, jan, "month")
+        self.assertEqual(feb, date(2024, 2, 29))
+        self.assertEqual(following(jan, feb, "month"), date(2024, 3, 31))
+        self.assertEqual(following(feb, feb, "year"), date(2025, 2, 28))
+        self.assertEqual(following(jan, jan, "week"), date(2024, 2, 7))
+
+    def test_document_is_private_and_validated(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        self.auth(self.manager)
+        url = "/api/finance/expenses/"
+        body = dict(date=self.today, category=self.rent.pk, amount=100)
+        bad = self.client.post(url, dict(body, document=SimpleUploadedFile("x.pdf", b"invalid")))
+        self.assertEqual(bad.status_code, 400)
+        self.assertFalse(Expense.objects.exists())
+        incomplete = self.client.post(url, dict(body, planned="true", has_upload="true"))
+        self.assertEqual(incomplete.status_code, 400)
+        self.assertFalse(Expense.objects.exists())
+        content = b"%PDF-1.4\n%%EOF"
+        created = self.client.post(url, dict(body, planned="true", has_upload="true",
+                                             document=SimpleUploadedFile("bill.pdf", content)))
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertTrue(created.data["planned"])
+        detail = f"{url}{created.data['id']}/"
+        self.assertEqual(self.client.get(url).data["rows"][0]["document_name"], "bill.pdf")
+        self.assertEqual(self.client.get(detail + "document/").content, content)
+        self.auth(self.cook)
+        self.assertEqual(self.client.get(detail + "document/").status_code, 403)
+        self.assertEqual(self.client.get(url + "history/").status_code, 403)
+        self.auth(self.manager)
+        self.client.patch(detail, {"remove_document": True}, format="json")
+        self.assertEqual(self.client.get(detail + "document/").status_code, 404)
+
+    def test_category_tree_budget_and_archive(self):
+        self.auth(self.manager)
+        url = "/api/finance/expense-categories/"
+        sub = self.client.post(url, dict(name="Отопление", parent=self.utils.pk, monthly_limit="4500"), format="json")
+        self.assertEqual(sub.status_code, 201, sub.data)
+        self.assertEqual(sub.data["monthly_limit"], "4500.00")
+        self.assertEqual(self.client.post(url, dict(name="Дубль", parent=sub.data["id"])).status_code, 400)
+        self.assertEqual(self.client.post(url, dict(name="Отопление")).status_code, 400)
+        self.assertEqual(self.client.patch(f"{url}{self.utils.pk}/", dict(parent=sub.data["id"])).status_code, 400)
+        self.assertEqual(self.client.patch(f"{url}{sub.data['id']}/", {"is_active": False}, format="json").status_code, 200)
+        self.assertEqual(self.client.post("/api/finance/expenses/", dict(
+            date=self.today, category=sub.data["id"], amount=100)).status_code, 400)
+
+
 class ProfitReportTests(APITestCase):
     """Отчёт о прибыли: выручка − себестоимость − ФОТ − прочие расходы."""
 
@@ -334,12 +430,138 @@ class ProfitReportTests(APITestCase):
         OrderItem.objects.create(
             order=order, variant=variant, quantity=qty, unit_price=variant.price
         )
+        from inventory.services import freeze_order_costs
+        freeze_order_costs(order)
         order.total = variant.price * qty
         order.save(update_fields=["total"])
         return order
 
     def report(self):
         return self.client.get(f"/api/finance/payroll/report/?month={self.month}").data
+
+    def test_payment_freezes_cost_before_recipe_and_price_change(self):
+        from inventory.models import Receipt, ReceiptItem, RecipeItem
+        from inventory.services import write_off_order_item
+        from payments.services import record_manual_payment
+
+        self.auth(self.manager)
+        order = Order.objects.create(table="1", status=Order.Status.OPEN, total=1000)
+        item = order.items.create(variant=self.burger, quantity=2, unit_price=500)
+        record_manual_payment(order, "cash")
+        ReceiptItem.objects.create(receipt=Receipt.objects.create(), item=self.meat,
+                                   quantity=1000, unit_cost=4)
+        RecipeItem.objects.update(quantity=200)
+        item.refresh_from_db()
+        write_off_order_item(item)
+        self.assertEqual(self.report()["cogs"], "300.00")
+
+    def test_ready_before_payment_includes_modifier_and_price_delta(self):
+        from catalog.models import Modifier, ModifierEffect, ModifierGroup
+        from inventory.models import RecipeItem
+        from inventory.services import write_off_order_item
+        from payments.services import record_manual_payment
+
+        self.auth(self.manager)
+        order = Order.objects.create(table="1", status=Order.Status.OPEN, total=1100)
+        item = order.items.create(variant=self.burger, quantity=2, unit_price=500)
+        mod = Modifier.objects.create(group=ModifierGroup.objects.create(name="Добавки"),
+                                      name="Ещё мясо")
+        ModifierEffect.objects.create(modifier=mod, kind="add", item=self.meat, quantity=25)
+        item.modifiers.create(modifier=mod, name=mod.name, price_delta=50)
+        write_off_order_item(item)
+        RecipeItem.objects.all().delete()
+        record_manual_payment(order, "cash")
+        self.sell(self.salad, 1)
+        result = self.report()
+        self.assertEqual(result["cogs"], "375.00")
+        self.assertEqual(result["cost_coverage"], 78.6)  # 1100 / 1400
+        self.assertEqual(result["cost_missing_lines"], 1)
+
+    def test_migration_uses_only_prices_known_at_sale(self):
+        from importlib import import_module
+        from django.db import connection
+        from django.db.migrations.loader import MigrationLoader
+        from inventory.models import Receipt, ReceiptItem, RecipeItem
+
+        self.auth(self.manager)
+        order = self.sell(self.burger, 2)
+        order.items.update(portion_cost=None, cost_source=None)
+        ReceiptItem.objects.create(receipt=Receipt.objects.create(), item=self.meat,
+                                   quantity=1000, unit_cost=4)
+        migration = import_module("orders.migrations.0052_restore_costs")
+        apps = MigrationLoader(connection).project_state(migration.Migration.dependencies).apps
+        restore = migration.restore_costs
+        restore(apps, connection.schema_editor())
+        RecipeItem.objects.update(quantity=300)
+        restore(apps, connection.schema_editor())
+        result = self.report()
+        self.assertEqual(result["cogs"], "300.00")
+        self.assertEqual(result["cost_estimated_lines"], 1)
+        self.assertTrue(result["is_estimate"])
+
+    def test_future_receipt_cannot_fill_missing_cost(self):
+        from inventory.models import Receipt, ReceiptItem
+        from inventory.services import freeze_order_costs
+
+        self.auth(self.manager)
+        ReceiptItem.objects.all().delete()
+        order = self.sell(self.burger, 1)
+        ReceiptItem.objects.create(receipt=Receipt.objects.create(), item=self.meat,
+                                   quantity=1000, unit_cost=4)
+        freeze_order_costs(order)
+        result = self.report()
+        self.assertEqual(result["cogs"], "0.00")
+        self.assertTrue(result["is_estimate"])
+        self.assertEqual(result["cost_missing_lines"], 1)
+
+    def test_payment_prices_multiple_lines_with_modifiers_in_one_batch(self):
+        from catalog.models import Modifier, ModifierEffect, ModifierGroup
+        from inventory.services import freeze_order_costs
+
+        order = Order.objects.create(table="1", status=Order.Status.OPEN)
+        mod = Modifier.objects.create(group=ModifierGroup.objects.create(name="Добавки"),
+                                      name="Ещё мясо")
+        ModifierEffect.objects.create(modifier=mod, kind="add", item=self.meat, quantity=25)
+        for _ in range(3):
+            item = order.items.create(variant=self.burger, quantity=1, unit_price=500)
+            item.modifiers.create(modifier=mod, name=mod.name, price_delta=50)
+        order.items.create(variant=self.burger, quantity=1, unit_price=500)
+        from core.tenancy import organization_context
+        with organization_context(order.organization), self.assertNumQueries(5):
+            freeze_order_costs(order)
+        self.assertEqual(list(order.items.values_list("portion_cost", flat=True)),
+                         [Decimal("187.50")] * 3 + [Decimal("150")])
+
+    def test_partial_cloud_return_removes_only_returned_portion(self):
+        from payments.models import Payment
+
+        self.auth(self.manager)
+        order = self.sell(self.burger, 3)
+        item = order.items.get()
+        item.stock_written_off_at = timezone.now()
+        item.save(update_fields=["stock_written_off_at"])
+        Payment.objects.create(
+            order=order, purpose=Payment.Purpose.REFUND, status=Payment.Status.SUCCEEDED,
+            provider="evotor_cloud", amount=500,
+            kassa_meta={"item_quantities": {str(item.pk): "1"}},
+        )
+        result = self.report()
+        self.assertEqual(result["cogs"], "300.00")
+        self.assertEqual(result["revenue"], "1000.00")
+        self.assertEqual(result["cost_coverage"], 100.0)
+
+    def test_online_is_not_card_at_counter(self):
+        from payments.models import Payment
+
+        self.auth(self.manager)
+        order = self.sell(self.burger, 1, "card")
+        Payment.objects.create(order=order, purpose=Payment.Purpose.ORDER,
+                               status=Payment.Status.SUCCEEDED, provider="tbank", amount=500)
+        self.sell(self.burger, 2, "card")
+        result = self.report()
+        self.assertEqual(result["card"], "1000.00")
+        self.assertEqual(result["online"], "500.00")
+        self.assertEqual(result["revenue"], "1500.00")
 
     def test_revenue_checks_and_payment_split(self):
         self.auth(self.manager)
@@ -520,6 +742,7 @@ class ProfitReportTests(APITestCase):
         r = self.report()
         self.assertEqual(r["write_offs"], "150.00")
         self.assertEqual(r["write_offs_unpriced"], 1)
+        self.assertTrue(r["is_estimate"])
 
     def test_price_is_the_one_at_write_off_time(self):
         """Новый приход по другой цене не переписывает прошлые списания."""
@@ -587,3 +810,57 @@ class ProfitReportTests(APITestCase):
         self.auth(cook)
         res = self.client.get(f"/api/finance/payroll/report/?month={self.month}")
         self.assertEqual(res.status_code, 403)
+        self.assertEqual(self.client.get("/api/finance/payroll/overview/").status_code, 403)
+
+    def test_overview_reconciles_with_payroll_and_taxes(self):
+        from shifts.models import Shift, ShiftMember
+
+        self.auth(self.manager)
+        self.sell(self.burger, 10)
+        shift = Shift.objects.create(date=self.today, daily_rate=2000, bonus_percent=0)
+        ShiftMember.objects.create(shift=shift, user=self.manager, role="warehouse")
+        for name, amount, tax in [("Помещение", 500, False), ("Взнос", 150, True)]:
+            cat = ExpenseCategory.objects.create(name=name, is_tax=tax)
+            Expense.objects.create(date=self.today, category=cat, amount=amount)
+        self.write_off([{"item": self.meat.id, "quantity": "10"}])
+        result = self.client.get("/api/finance/payroll/overview/?period=week").data
+        current = result["current"]
+        self.assertEqual(current["profit"], self.report()["profit"])
+        self.assertEqual(current["operating_profit"], "985.00")
+        self.assertEqual(current["profit"], "835.00")
+        self.assertEqual(current["profit_margin"], 16.7)
+        tax = current["groups"]["taxes"][0]
+        self.assertEqual((tax["label"], tax["amount"]), ("Взнос", "150.00"))
+        self.assertEqual(tax["entries"][0]["amount"], "150.00")
+        self.assertEqual(current["groups"]["cogs"][0]["amount"], "1500.00")
+        self.assertEqual(current["groups"]["sales"][0]["label"], "В заведении")
+        self.assertEqual(len(current["days"]), 7)
+        for key in ("revenue", "profit", "costs"):
+            self.assertEqual(sum(Decimal(d[key]) for d in current["days"]), Decimal(current[key]))
+        self.assertEqual(result["previous"]["revenue"], "0.00")
+        self.assertIsNone(result["previous"]["profit_margin"])
+
+    def test_overview_custom_and_previous_period(self):
+        self.auth(self.manager)
+        previous = self.sell(self.burger, 1)
+        Order.objects.filter(pk=previous.pk).update(closed_at=timezone.now() - timedelta(days=1))
+        self.sell(self.burger, 3)
+        url = "/api/finance/payroll/overview/?period=custom"
+        result = self.client.get(f"{url}&from={self.today}&to={self.today}").data
+        self.assertEqual(result["current"]["profit"], "1050.00")
+        for key in ["sales", "cogs"]:
+            group = result["current"]["groups"][key][0]
+            self.assertIn("Заказ №", group["entries"][0]["title"])
+            self.assertEqual(group["entries"][0]["amount"], group["amount"])
+        self.assertEqual(result["previous"]["profit"], "350.00")
+        for args in ("", "&from=bad", "&from=2024-02-02&to=2024-01-01"):
+            self.assertEqual(self.client.get(url + args).status_code, 400)
+
+    def test_previous_month_handles_leap_year_and_partial_month(self):
+        from datetime import date
+        from .overview import periods
+
+        self.assertEqual(periods(date(2024, 3, 14), "month")[1],
+                         (date(2024, 2, 1), date(2024, 2, 14)))
+        self.assertEqual(periods(date(2024, 3, 31), "month")[1],
+                         (date(2024, 2, 1), date(2024, 2, 29)))
