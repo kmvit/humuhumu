@@ -18,6 +18,10 @@ class Category(TenantModel):
         KITCHEN = "kitchen", "Кухня"
         BAR = "bar", "Бар"
 
+    parent = models.ForeignKey(
+        "self", verbose_name="Родительская категория", on_delete=models.RESTRICT,
+        related_name="children", null=True, blank=True,
+    )
     name = models.CharField("Название", max_length=100)
     icon = models.ImageField(
         "Иконка", upload_to=tenant_upload_to("categories"), null=True, blank=True,
@@ -34,6 +38,17 @@ class Category(TenantModel):
         verbose_name = "Категория"
         verbose_name_plural = "Категории"
         ordering = ["sort_order", "name"]
+
+    def clean(self):
+        super().clean()
+        if self.parent_id is None:
+            return
+        from .hierarchy import CategoryTree
+
+        rows = Category.all_objects.filter(organization_id=self.organization_id) if self.organization_id else Category.objects.all()
+        tree = CategoryTree(rows.only("id", "parent_id"))
+        if self.parent_id not in tree.paths or self.pk in tree.paths[self.parent_id]:
+            raise ValidationError({"parent": "Выберите родителя своего заведения вне этой ветки."})
 
     def __str__(self):
         return self.name

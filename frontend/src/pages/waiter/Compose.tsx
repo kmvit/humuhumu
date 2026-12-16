@@ -1,3 +1,5 @@
+import CategoryNav from "../../components/CategoryNav";
+import { categoryTree } from "../../categoryTree";
 import { useEffect, useMemo, useState } from "react";
 import { get, post, ApiError } from "../../api";
 import type { Category, Order, Performer, Product, ProductVariant } from "../../types";
@@ -73,12 +75,12 @@ export default function Compose({
     if (!adding) get<Performer[]>("/shifts/performers/").then(setPerformers).catch(() => {});
   }, [adding]);
 
-  const sections = useMemo(() => {
-    const all = categories
-      .map((c) => ({ cat: c, items: products.filter((p) => p.category === c.id) }))
-      .filter((s) => s.items.length > 0);
-    return activeCat ? all.filter((s) => s.cat.id === activeCat) : all;
-  }, [categories, products, activeCat]);
+  const tree = useMemo(() => categoryTree(categories), [categories]);
+  const selected = tree.visible.find(c => c.id === activeCat)?.id ?? null;
+  const sections = useMemo(() => tree.visible
+    .filter(c => tree.within(c.id, selected))
+    .map(cat => ({ cat, items: products.filter(p => p.category === cat.id) }))
+    .filter(s => s.items.length > 0), [tree, products, selected]);
 
   /** Корзина держится на вариантах: продаётся объём, а не карточка. */
   const byVariant = useMemo(() => {
@@ -273,20 +275,7 @@ export default function Compose({
         </label>
       )}
 
-      <div className="scroll-x" style={{ margin: "10px 0 4px" }}>
-        <button className={"navlink" + (activeCat === null ? " active" : "")} onClick={() => setActiveCat(null)}>
-          <Icon name="spark" size={16} /> Все
-        </button>
-        {categories.map((c) => (
-          <button
-            key={c.id}
-            className={"navlink" + (activeCat === c.id ? " active" : "")}
-            onClick={() => setActiveCat(c.id)}
-          >
-            <Icon name={categoryIcon(c.name)} size={16} /> {c.name}
-          </button>
-        ))}
-      </div>
+      <CategoryNav tree={tree} active={selected} select={setActiveCat} />
 
       {loading ? (
         <div className="stack loose mt-5">
@@ -299,7 +288,7 @@ export default function Compose({
           <section className="menu-section enter" key={cat.id}>
             <div className="menu-head">
               <h2>
-                <Icon name={categoryIcon(cat.name)} size={18} /> {cat.name}
+                <Icon name={categoryIcon(cat.name)} size={18} /> {tree.label(cat.id)}
               </h2>
               <span className="unit">руб</span>
             </div>

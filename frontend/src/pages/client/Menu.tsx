@@ -1,3 +1,5 @@
+import CategoryNav from "../../components/CategoryNav";
+import { categoryTree } from "../../categoryTree";
 import { useEffect, useMemo, useState } from "react";
 import { get, post, ApiError } from "../../api";
 import type { Category, Order, Product, ProductVariant } from "../../types";
@@ -74,12 +76,13 @@ export default function Menu({ basket, outside }: { basket: Basket; outside?: Ex
 
   const menuCategories = outside?.categories ?? categories;
   const menuProducts = outside?.products ?? products;
-  const sections = useMemo(() => {
-    const all = menuCategories
-      .map((c) => ({ cat: c, items: menuProducts.filter((p) => p.category === c.id) }))
-      .filter((s) => s.items.length > 0);
-    return activeCat ? all.filter((s) => s.cat.id === activeCat) : all;
-  }, [menuCategories, menuProducts, activeCat]);
+  const tree = useMemo(() => categoryTree(menuCategories), [menuCategories]);
+  const selected = tree.visible.find(c => c.id === activeCat)?.id ?? null;
+  const sections = useMemo(() => tree.visible
+    .filter(c => tree.within(c.id, selected))
+    .map(cat => ({ cat, items: menuProducts.filter(p => p.category === cat.id) }))
+    .filter(s => s.items.length > 0), [tree, menuProducts, selected]);
+
   /** Корзина держится на вариантах: продаётся объём, а не карточка. */
   const byVariant = useMemo(() => {
     const map = new Map<number, { product: Product; variant: ProductVariant }>();
@@ -199,20 +202,7 @@ export default function Menu({ basket, outside }: { basket: Basket; outside?: Ex
         </>
       )}
 
-      <div className="scroll-x my-4">
-        <button className={"navlink" + (activeCat === null ? " active" : "")} onClick={() => setActiveCat(null)}>
-          <Icon name="spark" size={16} /> Все
-        </button>
-        {menuCategories.map((c) => (
-          <button
-            key={c.id}
-            className={"navlink" + (activeCat === c.id ? " active" : "")}
-            onClick={() => setActiveCat(c.id)}
-          >
-            <Icon name={categoryIcon(c.name)} size={16} /> {c.name}
-          </button>
-        ))}
-      </div>
+      <CategoryNav tree={tree} active={selected} select={setActiveCat} />
 
       {(outside?.loading ?? loading) ? (
         <div className="stack loose mt-5">
@@ -225,7 +215,7 @@ export default function Menu({ basket, outside }: { basket: Basket; outside?: Ex
           <section className="menu-section enter" key={cat.id}>
             <div className="menu-head">
               <h2>
-                <Icon name={categoryIcon(cat.name)} size={18} /> {cat.name}
+                <Icon name={categoryIcon(cat.name)} size={18} /> {tree.label(cat.id)}
               </h2>
               </div>
 

@@ -116,6 +116,7 @@ export interface Me {
 }
 
 export interface Category {
+  parent?: number | null;
   id: number;
   name: string;
   icon: string | null;

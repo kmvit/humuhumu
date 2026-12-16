@@ -1,3 +1,4 @@
+import { categoryTree, type CategoryTree } from "../../categoryTree";
 import { useEffect, useMemo, useState } from "react";
 import { del, get, patch, patchForm, post, postForm, ApiError } from "../../api";
 import Icon from "../../components/Icon";
@@ -53,6 +54,8 @@ const emptyVariant = (): VariantDraft => ({
 });
 
 type CategoryDraft = {
+  parent: number | null;
+  children: number[];
   id?: number;
   name: string;
   station: Station;
@@ -93,9 +96,11 @@ const draftFrom = (p: Product): ProductDraft => ({
   imageFile: null,
 });
 
-const emptyCategory = (): CategoryDraft => ({
+const emptyCategory = (parent: Category | null = null): CategoryDraft => ({
+  parent: parent?.id ?? null,
+  children: [],
   name: "",
-  station: "bar",
+  station: parent?.station ?? "bar",
   sort_order: "0",
   is_active: true,
 });
@@ -104,6 +109,7 @@ export default function Catalog() {
   const notify = useToast();
   const [tab, setTab] = useState<"menu" | "archive" | "options">("menu");
   const [cats, setCats] = useState<Category[]>([]);
+  const tree = useMemo(() => categoryTree(cats), [cats]);
   const [items, setItems] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [openCats, setOpenCats] = useState<Set<number>>(new Set());
@@ -160,6 +166,14 @@ export default function Catalog() {
     }
     return { byCat, archived };
   }, [items]);
+
+  const totals = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const [id, products] of byCat) {
+      for (const node of tree.path(id)) counts.set(node.id, (counts.get(node.id) ?? 0) + products.length);
+    }
+    return counts;
+  }, [tree, byCat]);
 
   const toggleCat = (id: number) =>
     setOpenCats((s) => {
@@ -294,15 +308,21 @@ export default function Catalog() {
     if (!cDraft.name.trim()) return notify("Укажите название", "bad");
     setSaving(true);
     try {
+      const previous = cDraft.id ? (tree.children.get(cDraft.id) ?? []).map(c => c.id) : [];
       const body = {
+        parent: cDraft.parent,
+        attach: cDraft.children.filter(id => !previous.includes(id)),
+        detach: previous.filter(id => !cDraft.children.includes(id)),
         name: cDraft.name.trim(),
         station: cDraft.station,
         sort_order: cDraft.sort_order || 0,
         is_active: cDraft.is_active,
       };
-      cDraft.id
-        ? await patch(`/categories/${cDraft.id}/`, body)
-        : await post("/categories/", body);
+      const saved = cDraft.id
+        ? await patch<Category>(`/categories/${cDraft.id}/`, body)
+        : await post<Category>("/categories/", body);
+      const ancestors = cDraft.parent ? tree.path(cDraft.parent).map(c => c.id) : [];
+      setOpenCats(prev => new Set([...prev, ...ancestors, saved.id]));
       notify(cDraft.id ? "Категория сохранена" : "Категория добавлена", "ok");
       setCDraft(null);
       await load();
@@ -413,12 +433,16 @@ export default function Catalog() {
         )}
 
         <div className="stack">
-          {cats.map((c, i) => {
+          {tree.ordered.map((c, i) => {
+            const parents = tree.path(c.id).slice(0, -1);
+            if (parents.some(p => !openCats.has(p.id))) return null;
+            const children = tree.children.get(c.id) ?? [];
             const list = byCat.get(c.id) ?? [];
             const open = openCats.has(c.id);
             return (
               // разделитель между категориями, но не над первой
-              <div key={c.id} className={i > 0 ? "rule-top" : undefined}>
+              <div key={c.id} className={i > 0 ? "rule-top" : undefined}
+                style={parents.length ? { marginLeft: Math.min(42, parents.length * 14), borderLeft: "2px solid var(--brand-soft)", paddingLeft: 6 } : undefined}>
                 <div className="row mt-2">
                   <button
                     className="icon-btn"
@@ -431,11 +455,14 @@ export default function Catalog() {
                   </button>
                   <div className="row-body">
                     <strong>
-                      {c.name}
+                      {parents.length > 2 ? tree.label(c.id) : c.name}
+                      {c.is_active && parents.some(p => !p.is_active) && <span className="badge mini ml-2">скрыта родителем</span>}
                       {!c.is_active && <span className="badge mini ml-2">скрыта</span>}
                     </strong>
                     <span className="muted">
-                      {STATION_LABEL[c.station]} · {list.length} блюд
+                      {children.length
+                        ? `Подкатегорий · ${children.length} · Всего блюд · ${totals.get(c.id) ?? 0}`
+                        : `${STATION_LABEL[c.station]} · Блюд · ${list.length}`}
                     </span>
                   </div>
                   {photosOn && (
@@ -458,6 +485,8 @@ export default function Catalog() {
                     onClick={() =>
                       setCDraft({
                         id: c.id,
+                        parent: c.parent ?? null,
+                        children: children.map(child => child.id),
                         name: c.name,
                         station: c.station,
                         sort_order: String(c.sort_order),
@@ -498,7 +527,12 @@ export default function Catalog() {
 
                 {open && (
                   <div className="stack tight mb-2">
-                    {list.length === 0 && (
+                    <div className="indent">
+                      <button className="btn sm ghost" onClick={() => setCDraft(emptyCategory(c))}>
+                        <Icon name="plus" size={14} /> Подкатегория
+                      </button>
+                    </div>
+                    {list.length === 0 && children.length === 0 && (
                       <p className="muted sm indent m-0">В категории пока нет блюд.</p>
                     )}
                     {list.map((p) => (
@@ -661,6 +695,7 @@ export default function Catalog() {
 
       {cDraft && (
         <CategoryForm
+          tree={tree}
           draft={cDraft}
           saving={saving}
           onChange={setCDraft}
@@ -684,6 +719,7 @@ function ProductForm({
 }) {
   const set = <K extends keyof ProductDraft>(k: K, v: ProductDraft[K]) =>
     onChange({ ...draft, [k]: v });
+  const categoryOptions = useMemo(() => categoryTree(cats), [cats]);
   // выбранный файл показываем сразу, до сохранения
   const preview = draft.imageFile ? URL.createObjectURL(draft.imageFile) : draft.image;
 
@@ -731,8 +767,8 @@ function ProductForm({
             value={draft.category}
             onChange={(e) => set("category", Number(e.target.value))}
           >
-            {cats.map((c) => (
-              <option key={c.id} value={c.id}>{c.name}</option>
+            {categoryOptions.ordered.map((c) => (
+              <option key={c.id} value={c.id}>{categoryOptions.label(c.id)}</option>
             ))}
           </select>
         </label>
@@ -886,14 +922,21 @@ function ProductForm({
 }
 
 function CategoryForm({
-  draft, saving, onChange, onClose, onSave,
+  tree, draft, saving, onChange, onClose, onSave,
 }: {
+  tree: CategoryTree;
   draft: CategoryDraft;
   saving: boolean;
   onChange: (d: CategoryDraft) => void;
   onClose: () => void;
   onSave: () => void;
 }) {
+  const [filter, setFilter] = useState("");
+  const canParent = tree.ordered.filter(c =>
+    (!draft.id || !tree.within(c.id, draft.id)) && !draft.children.some(id => tree.within(c.id, id)));
+  const canAttach = tree.ordered.filter(c =>
+    c.id !== draft.id && !(draft.parent && tree.within(draft.parent, c.id)) &&
+    tree.label(c.id).toLowerCase().includes(filter.trim().toLowerCase()));
   const set = <K extends keyof CategoryDraft>(k: K, v: CategoryDraft[K]) =>
     onChange({ ...draft, [k]: v });
 
@@ -923,6 +966,41 @@ function CategoryForm({
         />
       </label>
 
+      <label className="field">
+        <span className="label">Родительская категория</span>
+        <select className="input" value={draft.parent ?? ""}
+          onChange={e => set("parent", Number(e.target.value) || null)}>
+          <option value="">Верхний уровень</option>
+          {canParent.map(c => <option key={c.id} value={c.id}>{tree.label(c.id)}</option>)}
+        </select>
+      </label>
+      {tree.ordered.some(c => c.id !== draft.id) && (
+        <details className="field">
+          <summary className="label" style={{ cursor: "pointer", display: "list-item" }}>
+            Подкатегории из каталога · {draft.children.length}
+          </summary>
+          <p className="muted sm">Отметьте категории для переноса вместе с блюдами и вложенными разделами.
+            Если снять отметку, подкатегория вернётся на верхний уровень.</p>
+          <input className="input" value={filter} onChange={e => setFilter(e.target.value)}
+            aria-label="Поиск подкатегорий" placeholder="Поиск по названию" />
+          <div style={{ maxHeight: 224, overflowY: "auto", marginTop: 6 }}>
+            {canAttach.map(c => {
+              const selected = draft.children.includes(c.id);
+              const included = !selected && draft.children.some(id => tree.within(c.id, id));
+              return (
+                <label key={c.id} style={{ display: "flex", gap: 10, alignItems: "center", padding: "9px 3px" }}>
+                  <input type="checkbox" checked={selected || included} disabled={included}
+                    onChange={() => set("children", selected ? draft.children.filter(id => id !== c.id)
+                      : [...draft.children.filter(id => !tree.within(id, c.id)), c.id])} />
+                  <span className={included ? "muted" : ""}>{tree.label(c.id)}</span>
+                </label>
+              );
+            })}
+            {!canAttach.length && <p className="muted sm">Нет подходящих категорий</p>}
+          </div>
+        </details>
+      )}
+
       <div className="field">
         <span className="label">Куда уходят заказы</span>
         <div className="wrap">
@@ -938,7 +1016,7 @@ function CategoryForm({
           ))}
         </div>
         <p className="muted sm mt-2 m-0">
-          На чей экран попадут блюда этой категории.
+          Станция действует только для блюд самой категории. Подкатегории сохраняют свои станции.
         </p>
       </div>
 
@@ -964,6 +1042,9 @@ function CategoryForm({
         </div>
       </div>
 
+      {!draft.is_active && draft.children.length > 0 && (
+        <p className="muted sm">Скрытие категории уберёт из меню всю ветку.</p>
+      )}
       <button className="btn block mt-3" disabled={saving} onClick={onSave}>
         <Icon name="check" size={17} /> Сохранить
       </button>

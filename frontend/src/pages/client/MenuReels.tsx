@@ -1,3 +1,5 @@
+import CategoryNav from "../../components/CategoryNav";
+import { categoryTree } from "../../categoryTree";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { get, post, ApiError } from "../../api";
 import type { Category, Order, Product, ProductVariant } from "../../types";
@@ -49,6 +51,8 @@ export default function MenuReels({ basket, outside }: { basket: Basket; outside
   const [submitting, setSubmitting] = useState(false);
   const notify = useToast();
   const [activeIdx, setActiveIdx] = useState(0);
+  const [showSections, setShowSections] = useState(false);
+  const [section, setSection] = useState<number | null>(null);
   const [table] = useState<string | null>(() => external ? null : initTable());
   const [coach, setCoach] = useState<boolean>(() => !localStorage.getItem(COACH_KEY));
   const [likes, setLikes] = useState<Record<number, number>>({}); // pid -> счётчик
@@ -118,18 +122,19 @@ export default function MenuReels({ basket, outside }: { basket: Basket; outside
   // страницы пейджера: категории с позициями + «Хиты» (топ по лайкам) в конце.
   // Состав «Хитов» берём из серверных лайков и держим стабильным на сессию,
   // чтобы страница не перетасовывалась под пальцем при каждом лайке.
+  const tree = useMemo(() => categoryTree(menuCategories), [menuCategories]);
   const pages = useMemo(() => {
-    const catPages = [...menuCategories]
-      .sort((a, b) => a.sort_order - b.sort_order)
+    const visible = new Set(tree.visible.map(c => c.id));
+    const catPages = tree.visible
       .map((c) => ({
         key: `c${c.id}`,
-        label: c.name,
+        label: tree.label(c.id),
         icon: categoryIcon(c.name),
         items: menuProducts.filter((p) => p.category === c.id && p.is_available),
       }))
       .filter((s) => s.items.length > 0);
     const top = menuProducts
-      .filter((p) => p.is_available && (p.likes ?? 0) > 0)
+      .filter((p) => visible.has(p.category) && p.is_available && (p.likes ?? 0) > 0)
       // при равных лайках вперёд идёт то, что добавили позже: у новинки лайков
       // ещё мало, и без этого она вечно оказывалась бы в хвосте хитов.
       // Отдельной даты у товара нет, но id автоинкрементный — больше = новее.
@@ -141,7 +146,7 @@ export default function MenuReels({ basket, outside }: { basket: Basket; outside
     // «Хиты» последними: гость открывает ленту на меню, а не на витрине
     // лайков — и не пролистывает её каждый раз, чтобы дойти до еды
     return [...catPages, ...topPage];
-  }, [menuCategories, menuProducts]);
+  }, [tree, menuProducts]);
 
   // Категория, на которой гость сейчас. Индекс подрезаем: состав страниц
   // может измениться (пришли лайки — появились «Хиты»), а activeIdx остаться
@@ -283,15 +288,37 @@ export default function MenuReels({ basket, outside }: { basket: Basket; outside
               </button>
             ))}
           </div>
-          <div className="reels-now" key={current.key}>
+          <button type="button" className="reels-now" key={current.key}
+            style={{ background: "none", padding: 0, border: 0, cursor: "pointer", width: "100%" }}
+            aria-label="Выбрать категорию" onClick={() => { setSection(null); setShowSections(true); }}>
             <span className={current.key === "top" ? "reels-top-mark" : undefined}>
               <Icon name={current.icon} size={15} filled={current.key === "top"} />
             </span>
-            <strong>{current.label}</strong>
+            <strong>{current.label}</strong><Icon name="arrowDown" size={14} />
             <span className="reels-count">{activeIdx + 1} / {pages.length}</span>
-          </div>
+          </button>
         </div>
       </div>
+
+      {showSections && (
+        <Modal variant="sheet" label="Категории меню" onClose={() => setShowSections(false)}
+          head={<div className="between">
+            <strong className="title">Категории меню</strong>
+            <button className="icon-btn" aria-label="Закрыть" onClick={() => setShowSections(false)}>
+              <Icon name="close" size={18} />
+            </button>
+          </div>}>
+          <CategoryNav tree={tree} active={section} select={setSection} />
+          <div className="stack tight">
+            {pages.map((page, i) => {
+              if (section !== null && (page.key === "top" || !tree.within(page.items[0].category, section))) return null;
+              return <button key={page.key} className="btn ghost" onClick={() => { goCat(i); setShowSections(false); }}>
+                <Icon name={page.icon} size={16} /> {page.label}
+              </button>;
+            })}
+          </div>
+        </Modal>
+      )}
 
       {/* горизонтальный пейджер: хиты + категории */}
       <div className="reels-track" ref={trackRef} onScroll={onTrackScroll}>

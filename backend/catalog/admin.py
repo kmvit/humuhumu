@@ -21,7 +21,8 @@ from .models import (
 
 @admin.register(Category)
 class CategoryAdmin(admin.ModelAdmin):
-    list_display = ("name", "station", "sort_order", "is_active")
+    list_display = ("name", "parent", "station", "sort_order", "is_active")
+    list_select_related = ("parent",)
     list_editable = ("station", "sort_order", "is_active")
     list_filter = ("station",)
 

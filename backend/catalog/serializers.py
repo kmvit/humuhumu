@@ -1,4 +1,10 @@
+from django.core.exceptions import ValidationError
+from django.db import transaction
 from rest_framework import serializers
+
+from core.models import Organization
+from core.tenancy import current_organization
+from .hierarchy import CategoryTree
 
 from .models import (
     Category,
@@ -27,11 +33,39 @@ class RelativeImageField(serializers.ImageField):
 
 
 class CategorySerializer(serializers.ModelSerializer):
+    parent = serializers.PrimaryKeyRelatedField(queryset=Category.objects, allow_null=True, required=False)
+    attach = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, write_only=True)
+    detach = serializers.ListField(child=serializers.IntegerField(min_value=1), required=False, write_only=True)
     icon = RelativeImageField(required=False, allow_null=True)
 
     class Meta:
         model = Category
-        fields = ("id", "name", "icon", "station", "sort_order", "is_active")
+        fields = ("id", "name", "icon", "station", "sort_order", "is_active", "parent", "attach", "detach")
+
+    @transaction.atomic
+    def save(self, **kwargs):
+        # Serialize moves even when two users move different branches at the same time.
+        Organization.objects.select_for_update().get(pk=current_organization().pk)
+        if self.instance:
+            self.instance = Category.objects.select_for_update().get(pk=self.instance.pk)
+        attach = set(self.validated_data.pop("attach", []))
+        detach = set(self.validated_data.pop("detach", []))
+        ids = attach | detach
+        affected = dict(Category.objects.filter(pk__in=ids).values_list("pk", "parent_id"))
+        if attach & detach or ids != affected.keys() or any(
+            not self.instance or affected[key] != self.instance.pk for key in detach
+        ):
+            raise serializers.ValidationError({"detail": "Список категорий изменился. Обновите каталог."})
+        category = super().save(**kwargs)
+        if detach:
+            Category.objects.filter(pk__in=detach).update(parent=None)
+        if attach:
+            Category.objects.filter(pk__in=attach).update(parent=category)
+        try:
+            CategoryTree(Category.objects.only("id", "parent_id"))
+        except ValidationError as exc:
+            raise serializers.ValidationError({"detail": exc.messages[0]}) from exc
+        return category
 
 
 class ProductVariantSerializer(serializers.ModelSerializer):
@@ -117,6 +151,14 @@ class ModifierGroupSerializer(serializers.ModelSerializer):
 
 
 class ProductSerializer(serializers.ModelSerializer):
+    category_path = serializers.SerializerMethodField()
+
+    def get_category_path(self, obj):
+        # Эвотор получает каталог одним запросом за товарами.
+        if not hasattr(self, "_tree"):
+            self._tree = self.context.get("category_tree") or CategoryTree(Category.objects.all())
+        return self._tree.labels(obj.category_id)
+
     category_name = serializers.CharField(source="category.name", read_only=True)
     image = RelativeImageField(required=False, allow_null=True)
     thumbnail = serializers.SerializerMethodField()
@@ -151,6 +193,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "id",
             "category",
             "category_name",
+            "category_path",
             "name",
             "description",
             "image",

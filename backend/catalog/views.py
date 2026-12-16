@@ -4,7 +4,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Count, Exists, OuterRef, Prefetch, ProtectedError
+from django.db.models import Count, Exists, OuterRef, Prefetch, ProtectedError, RestrictedError
 from django.utils import timezone
 from rest_framework import generics, mixins, serializers, status, viewsets
 from rest_framework.decorators import action
@@ -17,6 +17,7 @@ from users.permissions import IsAdminRole, ReadOnlyOrAdmin
 from inventory.models import StockItem
 from orders.models import OrderItem
 
+from .hierarchy import CategoryTree
 from .image_ai import build_prompt, build_refine_prompt
 from .models import (
     Category,
@@ -63,6 +64,9 @@ class ProtectedDeleteMixin:
     def destroy(self, request, *args, **kwargs):
         try:
             return super().destroy(request, *args, **kwargs)
+        except RestrictedError:
+            return Response({"detail": "Сначала перенесите подкатегории в другой раздел или на верхний уровень."},
+                            status=status.HTTP_409_CONFLICT)
         except ProtectedError:
             return Response(
                 {"detail": self.protected_message},
@@ -85,7 +89,7 @@ class CategoryViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
         # гостям и персоналу показываем только активные; владельцу — все,
         # иначе выключенную категорию нечем будет включить обратно
         if getattr(self.request.user, "role", None) != "admin":
-            qs = qs.filter(is_active=True)
+            qs = qs.filter(pk__in=CategoryTree(qs).visible())
         return qs
 
 
@@ -104,7 +108,11 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
             return [AllowAny()]
         return super().get_permissions()
 
+    def get_serializer_context(self):
+        return {**super().get_serializer_context(), "category_tree": getattr(self, "category_tree", None)}
+
     def get_queryset(self):
+        self.category_tree = CategoryTree(Category.objects.all())
         qs = Product.objects.select_related("category").annotate(
             likes_count=Count("likes")
         )
@@ -117,7 +125,7 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
             ),
         )
         if getattr(self.request.user, "role", None) != "admin":
-            qs = qs.filter(is_available=True, is_archived=False).prefetch_related(
+            qs = qs.filter(is_available=True, is_archived=False, category_id__in=self.category_tree.visible()).prefetch_related(
                 Prefetch(
                     "variants",
                     queryset=ProductVariant.objects.filter(is_active=True),
@@ -136,7 +144,9 @@ class ProductViewSet(ProtectedDeleteMixin, viewsets.ModelViewSet):
                 )
         category = self.request.query_params.get("category")
         if category:
-            qs = qs.filter(category_id=category)
+            if not category.isascii() or not category.isdigit() or len(category) > 19:
+                raise serializers.ValidationError({"category": "Неверная категория."})
+            qs = qs.filter(category_id__in=self.category_tree.descendants(int(category)))
         return qs
 
     # ——— варианты: цена/размеры правятся одной формой с товаром ———
