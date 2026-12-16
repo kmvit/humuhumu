@@ -74,6 +74,7 @@ export type Role = "client" | "waiter" | "cook" | "bar" | "warehouse" | "admin";
 
 /** Сотрудник заведения — раздел «Сотрудники» в панели владельца. */
 export interface StaffMember {
+  has_pin?: boolean;
   id: number;
   username: string;
   name: string;

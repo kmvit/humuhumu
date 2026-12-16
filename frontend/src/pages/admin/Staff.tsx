@@ -30,15 +30,44 @@ type Draft = {
   name: string;
   role: StaffRole;
   password: string;
+  pin?: string;
 };
 
 const EMPTY: Draft = { username: "", name: "", role: "waiter", password: "" };
+
+function PinInput({ value, change }: { value: string; change: (pin: string) => void }) {
+  const generate = () => {
+    const bytes = new Uint8Array(12);
+    let code = "";
+    while (code.length < 6) {
+      crypto.getRandomValues(bytes);
+      for (const byte of bytes) {
+        if (byte < 250) code += byte % 10;
+        if (code.length === 6) break;
+      }
+    }
+    change(code);
+  };
+  return (
+    <div className="field">
+      <label>
+        <span className="label">PIN сотрудника</span>
+        <input className="input" inputMode="numeric" autoComplete="off" maxLength={6}
+          value={value} placeholder="6 цифр" onChange={e => change(e.target.value.replace(/[^0-9]/g, ""))} />
+      </label>
+      <button className="btn sm ghost" onClick={generate}>Сгенерировать PIN</button>
+      <p className="muted">Передайте код сотруднику. После сохранения он будет скрыт.</p>
+    </div>
+  );
+}
 
 export default function Staff() {
   const counter = useSite()?.service_mode === "counter";
   const [people, setPeople] = useState<StaffMember[]>([]);
   const [showDismissed, setShowDismissed] = useState(false);
   const [form, setForm] = useState<Draft | null>(null);
+  const [pinFor, setPinFor] = useState<StaffMember | null>(null);
+  const [pin, setPin] = useState("");
   const [pwFor, setPwFor] = useState<StaffMember | null>(null);
   const [password, setPassword] = useState("");
   const [saving, setSaving] = useState(false);
@@ -116,6 +145,24 @@ export default function Staff() {
       .finally(() => setSaving(false));
   };
 
+  const changePin = (next: string | null) => {
+    if (!pinFor) return;
+    setSaving(true);
+    patch<StaffMember>(`/staff/${pinFor.id}/`, { pin: next })
+      .then((updated) => {
+        if (updated.has_pin !== (next !== null)) {
+          notify("Обновите сервер для управления PIN", "bad");
+          return;
+        }
+        notify(next ? "PIN сохранён" : "PIN отключён", "ok");
+        setPinFor(null);
+        setPin("");
+        load();
+      })
+      .catch(fail)
+      .finally(() => setSaving(false));
+  };
+
   const changePassword = () => {
     if (!pwFor) return;
     setSaving(true);
@@ -164,6 +211,7 @@ export default function Staff() {
                 <span className="muted"> · {p.role_display}</span>
                 <div className="muted subtitle">
                   логин: {p.username}
+                  {p.has_pin && " · PIN задан"}
                   {!p.is_active && " · уволен"}
                 </div>
               </div>
@@ -180,6 +228,11 @@ export default function Staff() {
                 >
                   Пароль
                 </button>
+                {p.is_active && p.has_pin !== undefined && (
+                  <button className="btn sm ghost" onClick={() => { setPin(""); setPinFor(p); }}>
+                    PIN
+                  </button>
+                )}
                 <button className="btn sm ghost" onClick={() => toggle(p)}>
                   {p.is_active ? "Уволить" : "Вернуть"}
                 </button>
@@ -236,6 +289,13 @@ export default function Staff() {
               />
             </label>
           )}
+          {!form.id && people.some(p => p.has_pin !== undefined) && (
+            <>
+              <PinInput value={form.pin ?? ""} change={pin => setForm({ ...form, pin: pin || undefined })} />
+              <p className="muted">Для входа только по PIN оставьте пароль пустым.
+                Для обоих способов задайте пароль и PIN.</p>
+            </>
+          )}
           <div className="field">
             <span className="label">Роль</span>
             <div className="grid cols-2 mt-2">
@@ -288,6 +348,21 @@ export default function Staff() {
               </div>
             </div>
           )}
+        </Modal>
+      )}
+
+      {pinFor && (
+        <Modal onClose={() => { setPinFor(null); setPin(""); }}
+          head={<strong>PIN для «{pinFor.name || pinFor.username}»</strong>}>
+          <PinInput value={pin} change={setPin} />
+          <div className="wrap mt-3">
+            <button className="btn" disabled={saving || pin.length !== 6} onClick={() => changePin(pin)}>
+              {pinFor.has_pin ? "Заменить PIN" : "Сохранить PIN"}
+            </button>
+            {pinFor.has_pin && (
+              <button className="btn ghost" disabled={saving} onClick={() => changePin(null)}>Отключить PIN</button>
+            )}
+          </div>
         </Modal>
       )}
 

@@ -3,7 +3,7 @@ from django.db import models
 
 from django.contrib.auth.models import UserManager
 
-from core.tenancy import TenantManager, TenantMixin
+from core.tenancy import TenantManager, TenantMixin, TenantModel
 
 
 class User(AbstractUser, TenantMixin):
@@ -67,3 +67,25 @@ class User(AbstractUser, TenantMixin):
 
     def __str__(self):
         return self.phone or self.username
+
+
+class StaffPin(TenantModel):
+    user = models.OneToOneField(User, on_delete=models.CASCADE)
+    digest = models.CharField(max_length=64, editable=False)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["organization", "digest"], name="unique_staff_pin_per_org")
+        ]
+
+
+class PinAttempt(TenantModel):
+    challenge_hash = models.CharField(max_length=64)
+    device_hash = models.CharField(max_length=64)
+    failed = models.BooleanField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta(TenantModel.Meta):
+        constraints = [
+            models.UniqueConstraint(fields=["organization", "challenge_hash"], name="single_use_pin_challenge")
+        ]

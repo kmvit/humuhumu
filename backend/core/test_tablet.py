@@ -15,8 +15,8 @@ from payments.models import Payment
 from users.models import User
 
 
-def signed_proof(api, key, action, gen):
-    token = api.post("/api/pos/tablet/challenge/").data["challenge"]
+def signed_proof(api, key, action, gen, token=None):
+    token = token or api.post("/api/pos/tablet/challenge/").data["challenge"]
     raw = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     message = f"padacha.pos.v1\n{token}\n{action}\n{gen}".encode()
     sig = key.sign(message, ec.ECDSA(hashes.SHA256()))

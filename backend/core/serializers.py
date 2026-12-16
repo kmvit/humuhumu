@@ -54,6 +54,7 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
     evotor_bonus_redemption = serializers.SerializerMethodField()
     kassa_payment = serializers.SerializerMethodField()
     counter_register_required = serializers.SerializerMethodField()
+    staff_pin_enabled = serializers.SerializerMethodField()
     tablet_payment_simulator = serializers.SerializerMethodField()
     accent_color = serializers.RegexField(
         regex=r"^#[0-9a-fA-F]{6}$",
@@ -136,6 +137,11 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
 
         return kassa_only() or self.get_evotor_lan_payment(obj)
 
+    def get_staff_pin_enabled(self, obj) -> bool:
+        from users.models import StaffPin
+
+        return StaffPin.objects.filter(user__is_active=True).exists()
+
     def get_tablet_payment_simulator(self, obj) -> bool:
         from payments.tablet_simulator import enabled
 
@@ -186,6 +192,7 @@ class SiteSettingsSerializer(serializers.ModelSerializer):
             "kassa_payment",
             "counter_register_required",
             "tablet_payment_simulator",
+            "staff_pin_enabled",
             "evotor_lan",
             "evotor_lan_payment",
             "evotor_cloud",

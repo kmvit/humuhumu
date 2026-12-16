@@ -15,11 +15,14 @@ admin) заводит людей, меняет им пароли и увольн
 """
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.db.models import Exists, OuterRef
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from .models import User
+from .models import StaffPin, User
+from .pin import PinField, set_pin
 from .permissions import IsAdminRole
 
 #: Кого владелец может заводить. Своя роль (admin) в списке есть —
@@ -36,6 +39,8 @@ STAFF_ROLES = [
 class StaffSerializer(serializers.ModelSerializer):
     """Сотрудник глазами владельца. Пароль только на запись."""
 
+    pin = PinField(write_only=True, required=False, allow_null=True)
+    has_pin = serializers.BooleanField(read_only=True, default=False)
     password = serializers.CharField(write_only=True, required=False, allow_blank=True)
     name = serializers.CharField(source="first_name", required=False, allow_blank=True)
     role_display = serializers.CharField(source="get_role_display", read_only=True)
@@ -51,6 +56,8 @@ class StaffSerializer(serializers.ModelSerializer):
             "phone",
             "is_active",
             "password",
+            "pin",
+            "has_pin",
         )
 
     def validate_role(self, value):
@@ -78,22 +85,38 @@ class StaffSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(list(exc.messages))
         return value
 
+    @transaction.atomic
     def create(self, validated_data):
+        pin = validated_data.pop("pin", None)
         password = validated_data.pop("password", "")
-        if not password:
-            raise serializers.ValidationError({"password": "Задайте пароль"})
+        if not password and not pin:
+            raise serializers.ValidationError({"password": "Задайте пароль или PIN"})
+        if "role" not in validated_data:
+            raise serializers.ValidationError({"role": "Выберите роль сотрудника."})
         user = User(**validated_data)
-        user.set_password(password)
+        user.set_password(password or None)
         user.save()
+        if pin:
+            set_pin(user, pin)
+            user.has_pin = True
         return user
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         password = validated_data.pop("password", "")
+        if "pin" in validated_data:
+            pin = validated_data.pop("pin")
+            if pin is None and not (password or instance.has_usable_password()):
+                raise serializers.ValidationError({"pin": "Сначала задайте пароль сотрудника."})
+            set_pin(instance, pin)
+            instance.has_pin = pin is not None
         for field, value in validated_data.items():
             setattr(instance, field, value)
         if password:
             instance.set_password(password)
-        instance.save()
+            validated_data["password"] = instance.password
+        if validated_data:
+            instance.save(update_fields=list(validated_data))
         return instance
 
 
@@ -115,6 +138,7 @@ class StaffViewSet(viewsets.ModelViewSet):
         # видит и не редактирует.
         return (
             User.tenant.filter(role__in=STAFF_ROLES, is_superuser=False)
+            .annotate(has_pin=Exists(StaffPin.objects.filter(user_id=OuterRef("pk"))))
             .order_by("role", "first_name", "username")
         )
 
@@ -130,7 +154,7 @@ class StaffViewSet(viewsets.ModelViewSet):
     def partial_update(self, request, *args, **kwargs):
         user = self.get_object()
         # Себе можно поменять пароль, имя и логин; роль и доступ — нельзя.
-        touches_more = set(request.data) - {"password", "name", "username"}
+        touches_more = set(request.data) - {"password", "name", "username", "pin"}
         if touches_more and (blocked := self._guard_self(user)):
             return blocked
         return super().partial_update(request, *args, **kwargs)

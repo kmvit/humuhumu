@@ -95,4 +95,11 @@ class OrganizationJWTAuthentication(JWTAuthentication):
             raise AuthenticationFailed(
                 "Токен выдан другому заведению", code="wrong_tenant"
             )
+        # Only PIN sessions depend on a live PIN.
+        if "staff_pin_id" in validated_token:
+            from .models import StaffPin
+
+            if (not user.is_staff_role or user.is_superuser or user.is_platform_admin
+                    or not StaffPin.objects.filter(user=user, pk=validated_token["staff_pin_id"]).exists()):
+                raise AuthenticationFailed("Войдите снова.", code="pin_revoked")
         return user

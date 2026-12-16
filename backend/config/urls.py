@@ -51,6 +51,7 @@ from payments.views import callback as payment_callback
 from payments.evotor_probe import page as evotor_probe_page
 from payments.evotor_api import tablet_admin as evotor_tablet_admin
 from shifts.views import ShiftViewSet
+from users import pin
 from users.staff import StaffViewSet
 from users.views import LoginView, MeView, RegisterView
 from wallet.views import (
@@ -105,6 +106,8 @@ api_patterns = [
     # авторизация
     path("pos/tablet/challenge/", tablet.challenge),
     path("pos/tablet/binding/", tablet.binding),
+    path("auth/pin/challenge/", pin.challenge),
+    path("auth/pin/", pin.login),
     path("auth/token/", LoginView.as_view(), name="token_obtain_pair"),
     path("auth/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
     path("auth/register/", RegisterView.as_view(), name="register"),
