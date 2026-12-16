@@ -207,6 +207,8 @@ class ShiftViewSet(viewsets.ViewSet):
         if request.method == "GET":
             today = timezone.localdate()
             return Response(work_state(request.user, current_work_member(request.user, today), today))
+        if request.auth and "shared_member" in request.auth:
+            return Response({"detail": "На общем планшете завершите смену по личному PIN."}, status=403)
         command = WorkShiftCommandSerializer(data=request.data)
         command.is_valid(raise_exception=True)
         state, conflict = change_work_shift(request.user, command.validated_data)

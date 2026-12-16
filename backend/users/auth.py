@@ -102,4 +102,12 @@ class OrganizationJWTAuthentication(JWTAuthentication):
             if (not user.is_staff_role or user.is_superuser or user.is_platform_admin
                     or not StaffPin.objects.filter(user=user, pk=validated_token["staff_pin_id"]).exists()):
                 raise AuthenticationFailed("Войдите снова.", code="pin_revoked")
+        if "shared_member" in validated_token:
+            from shifts.models import ShiftMember
+
+            if user.role != validated_token.get("shared_role") or not ShiftMember.objects.filter(
+                pk=validated_token["shared_member"], user=user, work_started_at__isnull=False,
+                work_ended_at__isnull=True, shift__closed_at__isnull=True,
+            ).exists():
+                raise AuthenticationFailed("Смена завершена или роль изменилась.", code="shift_closed")
         return user

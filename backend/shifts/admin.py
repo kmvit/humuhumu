@@ -124,23 +124,33 @@ class ShiftTypeAdmin(admin.ModelAdmin):
         return _without_bulk_delete(super().get_actions(request))
 
 
-class ShiftMemberInline(admin.TabularInline):
+class WorkTimeColumns:
+    @admin.display(description="Отработано")
+    def worked_time(self, member):
+        minutes = member.worked_minutes
+        if minutes is None:
+            return "На смене" if member.work_started_at else "—"
+        return f"{minutes // 60} ч {minutes % 60} мин"
+
+
+class ShiftMemberInline(WorkTimeColumns, admin.TabularInline):
     model = ShiftMember
     extra = 0
     fields = (
         "user", "role", "shift_type_name", "planned_hours", "starts_at", "ends_at",
+        "work_started_at", "work_ended_at", "worked_time",
         "rate", "is_senior", "in_kpi", "added_by", "added_at",
     )
     # название типа и план — снимок для истории, их правка ничего не меняет
-    readonly_fields = ("shift_type_name", "planned_hours", "added_at")
+    readonly_fields = ("shift_type_name", "planned_hours", "added_at", "work_started_at", "work_ended_at", "worked_time")
     autocomplete_fields = ("user", "added_by")
 
 
 @admin.register(Shift)
 class ShiftAdmin(admin.ModelAdmin):
-    list_display = ("date", "members_count", "revenue", "penalty", "payout_total")
+    list_display = ("date", "closed_at", "members_count", "revenue", "penalty", "payout_total")
     inlines = [ShiftMemberInline]
-    readonly_fields = ("created_at",)
+    readonly_fields = ("created_at", "closed_at")
     ordering = ["-date"]
 
     def get_queryset(self, request):
@@ -171,8 +181,9 @@ class ShiftAdmin(admin.ModelAdmin):
 
 
 @admin.register(ShiftMember)
-class ShiftMemberAdmin(admin.ModelAdmin):
-    list_display = ("shift", "user", "role", "added_by", "added_at")
+class ShiftMemberAdmin(WorkTimeColumns, admin.ModelAdmin):
+    readonly_fields = ("work_started_at", "work_ended_at", "worked_time")
+    list_display = ("shift", "user", "role", *readonly_fields, "added_by", "added_at")
     list_filter = ("role", "shift__date")
     search_fields = ("user__username", "user__first_name", "user__phone")
     autocomplete_fields = ("user", "added_by")

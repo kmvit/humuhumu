@@ -23,6 +23,16 @@ function fmtMoney(v: string | number | null | undefined): string {
   return Number(v ?? 0).toLocaleString("ru", { maximumFractionDigits: 2 });
 }
 
+function attendance(member: ShiftMember): string {
+  const start = member.work_started_at;
+  if (!start) return "";
+  const end = member.work_ended_at;
+  const minutes = member.worked_minutes ?? Math.max(0,
+    Math.floor(((end ? Date.parse(end) : Date.now()) - Date.parse(start)) / 60000));
+  const until = end ? ` до ${end.slice(11, 16)}` : "";
+  return `${end ? "Работал" : "На смене"} с ${start.slice(11, 16)}${until} · ${Math.floor(minutes / 60)} ч ${minutes % 60} мин`;
+}
+
 function fmtDay(iso: string): string {
   return new Date(iso).toLocaleDateString("ru", {
     weekday: "short",
@@ -153,6 +163,32 @@ export default function Shifts() {
 
   // состав смены правит только менеджер (склад) или админ
   const canEdit = shift?.can_edit ?? false;
+  // Коллеги входят с других планшетов. Не заменяем данные под открытой формой.
+  useEffect(() => {
+    if (!canEdit || tab !== "day" || day !== today || busy || editing || adding || penEdit || closingDay) return;
+    let active = true;
+    let pending = false;
+    const update = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const next = await get<Shift>(`/shifts/day/?date=${day}`);
+        if (active) setShift(prev => prev === shift ? next : prev);
+      } catch {
+        // При потере связи оставляем последнюю загруженную смену.
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = window.setInterval(update, 30000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [day, today, tab, shift, canEdit, busy, editing, adding, penEdit, closingDay]);
+
   useEffect(() => {
     if (!canEdit || staff.length) return;
     get<StaffUser[]>("/shifts/staff/").then(setStaff).catch(() => {});
@@ -752,11 +788,7 @@ export default function Shifts() {
                       ? ` · ${m.orders} зак. на ${fmtMoney(m.orders_total)}`
                       : ""}
                   </span>
-                  {m.work_started_at && <span className="muted">
-                    {m.work_ended_at ? "Работал" : "На смене"} с {m.work_started_at.slice(11, 16)}
-                    {m.work_ended_at && ` до ${m.work_ended_at.slice(11, 16)}`}
-                    {m.worked_minutes != null && ` · ${Math.floor(m.worked_minutes / 60)} ч ${m.worked_minutes % 60} мин`}
-                  </span>}
+                  {m.work_started_at && <span className="muted">{attendance(m)}</span>}
                   {/* оплата по часам: видно, что задержался или ушёл раньше */}
                   {m.paid_hours != null &&
                     m.planned_hours != null &&

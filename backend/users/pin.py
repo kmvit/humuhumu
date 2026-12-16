@@ -16,8 +16,10 @@ from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from core import tablet
-from core.models import Organization
-from shifts.work import start_on_login
+from core.models import Organization, SiteSettings
+from core.workplaces import ROLE_SCREEN, enabled
+from shifts.models import ShiftMember
+from shifts.work import change_work_shift, current_work_member, start_on_login
 from .models import PinAttempt, StaffPin
 
 
@@ -61,12 +63,39 @@ class LoginProof(tablet.CommandProof):
     pin = PinField()
 
 
+class SharedProof(LoginProof):
+    # The signed generation identifies the exact shift when closing.
+    action = serializers.ChoiceField(choices=[
+        "shared-join", "shared-close", *("shared-join-" + role for role in ROLE_SCREEN),
+    ])
+    order_snapshot = serializers.RegexField(r"^[0-9a-f]{64}$", required=False)
+
+
+def shared_session(user, data):
+    if data["action"] == "shared-close":
+        state, conflict = change_work_shift(user, {
+            "action": "close", "member_id": data["generation"],
+            "order_snapshot": data.get("order_snapshot"),
+        })
+        if conflict:
+            return Response({"detail": conflict, "work_shift": state}, status=409)
+        return Response(state)
+
+    if user.role not in ROLE_SCREEN or not enabled(SiteSettings.load(), ROLE_SCREEN[user.role]):
+        return Response({"detail": "Для этой роли нет общего рабочего места."}, status=403)
+    start_on_login(user)
+    member = current_work_member(user, timezone.localdate())
+    if not member or not member.work_started_at or member.work_ended_at:
+        return Response({"detail": "Смена за этот день уже закрыта."}, status=409)
+    return member
+
+
 @api_view(["POST"])
 @authentication_classes([])
 @permission_classes([AllowAny])
 @transaction.atomic
-def login(request):
-    proof = LoginProof(data=request.data)
+def login(request, shared=False):
+    proof = (SharedProof if shared else LoginProof)(data=request.data)
     proof.is_valid(raise_exception=True)
     data = proof.validated_data
     # The signing key identifies an installation for throttling, not a payment terminal.
@@ -90,10 +119,27 @@ def login(request):
         user__is_superuser=False, user__is_platform_admin=False,
     ).first()
     failed = not entry or not entry.user.is_staff_role
+    if shared and not failed:
+        if data["action"] == "shared-close":
+            failed = not ShiftMember.objects.filter(pk=data["generation"], user=entry.user).exists()
+        elif data["action"] != "shared-join":
+            failed = data["action"] != "shared-join-" + entry.user.role
     PinAttempt.objects.create(challenge_hash=challenge_hash, device_hash=device_hash, failed=failed)
     if failed:
         return Response(status=429 if device_failures.count() >= 5 or failures.count() >= 20 else 401)
-    start_on_login(entry.user)
+    if shared:
+        member = shared_session(entry.user, data)
+        if isinstance(member, Response):
+            return member
+    else:
+        start_on_login(entry.user)
     refresh = RefreshToken.for_user(entry.user)
     refresh["staff_pin_id"] = entry.pk
-    return Response({"access": str(refresh.access_token), "refresh": str(refresh)})
+    result = {}
+    if shared:
+        refresh["shared_member"] = member.pk
+        refresh["shared_role"] = entry.user.role
+        result.update(member_id=member.pk, started_at=timezone.localtime(member.work_started_at).isoformat(),
+                      id=entry.user_id, username=entry.user.username, role=entry.user.role,
+                      name=entry.user.first_name or entry.user.username)
+    return Response({**result, "access": str(refresh.access_token), "refresh": str(refresh)})

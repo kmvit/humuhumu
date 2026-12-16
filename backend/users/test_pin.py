@@ -131,3 +131,71 @@ class PinTests(TestCase):
         self.assertEqual(self.login(self.proof()).status_code, 429)
         PinAttempt.all_objects.filter(organization=self.org).update(created_at=timezone.now() - timedelta(minutes=6))
         self.assertEqual(self.login(self.proof()).status_code, 200)
+
+    def shared(self, pin, action="shared-join", member_id=0, **extra):
+        token = self.pos.post("/api/auth/pin/challenge/").data["challenge"]
+        proof = signed_proof(self.pos, self.key, action, member_id, token)
+        return self.pos.post("/api/auth/pin/shared/", dict(proof, pin=pin, **extra), format="json")
+
+    def shared_team(self, role="waiter"):
+        from core.models import SiteSettings
+
+        with organization_context(self.org):
+            site = SiteSettings.load()
+            site.plan = "hall"
+            site.service_mode = "hall"
+            site.workplaces = ["orders", "kitchen", "bar"]
+            site.save()
+            for i in range(4):
+                user = User.objects.create_user(f"team{i}", role=role, first_name=f"Работник {i}")
+                set_pin(user, f"54321{i}")
+
+    def test_shared_login_close_and_admin_time(self):
+        self.shared_team()
+        first = self.shared("543210").data
+        team = [first] + [self.shared(f"54321{i}", "shared-join-waiter").data for i in range(1, 4)]
+        self.assertEqual(len({m["member_id"] for m in team}), 4)
+        self.assertEqual(self.shared("543210").data["started_at"], first["started_at"])
+        self.assertEqual(self.shared("012345", "shared-join-waiter").status_code, 401)
+        self.assertEqual(self.shared("012345").status_code, 403)
+        self.assertEqual(self.shared("543211", "shared-close", first["member_id"]).status_code, 401)
+        headers = {"HTTP_AUTHORIZATION": "Bearer " + first["access"]}
+        self.assertEqual(self.pos.post("/api/shifts/work/", {
+            "action": "close", "member_id": first["member_id"],
+        }, **headers).status_code, 403)
+        report = self.api.get("/api/shifts/day/").data
+        self.assertEqual(report["members_count"], 4)
+        self.assertTrue(all(m["work_started_at"] and not m["work_ended_at"] for m in report["members"]))
+        result = self.shared("543210", "shared-close", first["member_id"])
+        self.assertEqual(result.data["state"], "closed")
+        self.assertEqual(self.pos.get("/api/users/me/", **headers).status_code, 401)
+        self.assertEqual(self.shared("543210").status_code, 409)
+        report = self.api.get("/api/shifts/day/").data
+        closed = [m for m in report["members"] if m["work_ended_at"]]
+        self.assertEqual([m["id"] for m in closed], [first["member_id"]])
+        self.assertEqual(closed[0]["worked_minutes"], 0)
+        for peer in team[1:]:
+            me = self.pos.get("/api/users/me/", HTTP_AUTHORIZATION="Bearer " + peer["access"])
+            self.assertEqual(me.data["id"], peer["id"])
+        self.assertEqual(self.api.post("/api/shifts/close_day/", {
+            "shift_id": report["id"], "member_ids": [p["member_id"] for p in team[1:]],
+        }, format="json").status_code, 200)
+        for peer in team[1:]:
+            self.assertEqual(self.pos.get("/api/users/me/", HTTP_AUTHORIZATION="Bearer " + peer["access"]).status_code, 401)
+
+    def test_shared_kitchen_roles_and_transfer(self):
+        from orders.models import Order
+        self.shared_team("cook")
+        self.assertEqual(self.shared("543210", "shared-join-bar").status_code, 401)
+        self.assertFalse(ShiftMember.all_objects.filter(organization=self.org).exists())
+        first = self.shared("543210").data
+        self.assertEqual(self.shared("543211", "shared-join-cook").data["role"], "cook")
+        with organization_context(self.org):
+            order = Order.objects.create(status="open", waiter_id=first["id"])
+        warning = self.shared("543210", "shared-close", first["member_id"])
+        self.assertEqual(warning.status_code, 409)
+        snapshot = warning.data["work_shift"]["order_snapshot"]
+        self.assertEqual(self.shared("543210", "shared-close", first["member_id"],
+                                     order_snapshot=snapshot).data["state"], "closed")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "open")

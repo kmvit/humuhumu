@@ -108,6 +108,7 @@ api_patterns = [
     path("pos/tablet/binding/", tablet.binding),
     path("auth/pin/challenge/", pin.challenge),
     path("auth/pin/", pin.login),
+    path("auth/pin/shared/", pin.login, {"shared": True}),
     path("auth/token/", LoginView.as_view(), name="token_obtain_pair"),
     path("auth/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
     path("auth/register/", RegisterView.as_view(), name="register"),
