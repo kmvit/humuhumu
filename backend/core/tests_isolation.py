@@ -149,6 +149,9 @@ class CrossTenantApiTests(TestCase):
         from finance.models import ExpectedReceipt, PayrollPlan, SupplierBill
 
         url = "/api/finance/calendar/"
+        # Вход владельца уже создал свою смену. Данные кафе Б не должны изменить её начисления.
+        own = self.client.get(url, **self.auth).data["undated"]
+        self.assertEqual([item["kind"] for item in own], ["payroll"])
         today = timezone.localdate()
         with organization_context(self.b):
             foreign = self.data_b["expense"]
@@ -161,7 +164,7 @@ class CrossTenantApiTests(TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.data["income"], "0.00")
         self.assertEqual(result.data["outgoing"], "0.00")
-        self.assertEqual(result.data["undated"], [])
+        self.assertEqual(result.data["undated"], own)
         for kind, obj in (("supplier", bill), ("expense", foreign)):
             response = self.client.post(url + "deadline/", {
                 "kind": kind, "id": obj.pk, "date": today,

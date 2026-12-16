@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.utils import timezone
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from catalog.models import Category, Product, ProductVariant
 from core.models import Organization, SiteSettings
@@ -46,12 +47,9 @@ class ShiftTests(APITestCase):
         cfg.save()
 
     def auth(self, user):
-        res = self.client.post(
-            "/api/auth/token/",
-            {"username": user.username, "password": "demo12345"},
-            format="json",
-        )
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
+        # Выбираем участника теста без автоматического изменения состава для расчёта выплат.
+        token = RefreshToken.for_user(user).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def put_in_shift(self, *users, date=None):
         self.auth(self.manager)

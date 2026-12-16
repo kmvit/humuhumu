@@ -78,6 +78,8 @@ export default function Shifts() {
   const [adding, setAdding] = useState(false);
   const [penEdit, setPenEdit] = useState(false); // менеджер правит ручной штраф
   const [penVal, setPenVal] = useState("");
+  const [closingDay, setClosingDay] = useState<Shift | null>(null);
+  const [workRevision, setWorkRevision] = useState(0);
   const [confirmRecalc, setConfirmRecalc] = useState(false);
   // правила оплаты (ставка, процент, штрафной стол) — вкладка владельца
   const [pay, setPay] = useState<PaySettings | null>(null);
@@ -218,6 +220,25 @@ export default function Shifts() {
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "Не получилось", "bad");
     } finally {
+      setBusy(false);
+    }
+  }
+
+  const openMembers = (s: Shift) => s.members.filter(m => m.work_started_at && !m.work_ended_at);
+
+  async function closeDay(target: Shift) {
+    setBusy(true);
+    try {
+      setShift(await post<Shift>("/shifts/close_day/", {
+        shift_id: target.id, member_ids: openMembers(target).map(m => m.id),
+      }));
+      notify("Общая смена закрыта", "ok");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Проверьте статус смены", "bad");
+      await loadDay(target.date).catch(() => {});
+    } finally {
+      setClosingDay(null);
+      setWorkRevision(n => n + 1);
       setBusy(false);
     }
   }
@@ -426,7 +447,7 @@ export default function Shifts() {
         ))}
 
       {tab === "day" && day === today && (
-        <WorkShift onChanged={() => { loadDay(day).catch(() => {}); }} />
+        <WorkShift key={workRevision} onChanged={() => { loadDay(day).catch(() => {}); }} />
       )}
       {/* ——— смена на день ——— */}
       {tab === "day" && shift && (
@@ -516,6 +537,27 @@ export default function Shifts() {
                 </button>
               )}
             </div>
+            {shift.closed_at ? (
+              <p className="muted mb-0">Общая смена закрыта {fmtDay(shift.closed_at.slice(0, 10))} в {shift.closed_at.slice(11, 16)}</p>
+            ) : canEdit && shift.id && shift.date === day && day <= today && (
+              <button className="btn sm ghost mt-3" disabled={busy} onClick={() => setClosingDay(shift)}>
+                Закрыть общую смену
+              </button>
+            )}
+            {closingDay && (
+              <Modal onClose={() => { if (!busy) setClosingDay(null); }}
+                head={<strong>Закрыть общую смену за {fmtDay(closingDay.date)}?</strong>}>
+                {openMembers(closingDay).length > 0 && (
+                  <p>Сейчас завершат работу {openMembers(closingDay).map(m => m.name).join(", ")}.</p>
+                )}
+                <p>Повторный вход не откроет смену за этот день. Открытые заказы останутся на доске.
+                  Кассовая смена на фискальном регистраторе не изменится.</p>
+                <div className="wrap">
+                  <button className="btn ghost" disabled={busy} onClick={() => setClosingDay(null)}>Отмена</button>
+                  <button className="btn" disabled={busy} onClick={() => closeDay(closingDay)}>Закрыть общую смену</button>
+                </div>
+              </Modal>
+            )}
           </div>
 
           {/* Прошлая смена считается по правилам дня открытия. Если их
@@ -713,6 +755,7 @@ export default function Shifts() {
                   {m.work_started_at && <span className="muted">
                     {m.work_ended_at ? "Работал" : "На смене"} с {m.work_started_at.slice(11, 16)}
                     {m.work_ended_at && ` до ${m.work_ended_at.slice(11, 16)}`}
+                    {m.worked_minutes != null && ` · ${Math.floor(m.worked_minutes / 60)} ч ${m.worked_minutes % 60} мин`}
                   </span>}
                   {/* оплата по часам: видно, что задержался или ушёл раньше */}
                   {m.paid_hours != null &&

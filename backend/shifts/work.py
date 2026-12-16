@@ -8,7 +8,8 @@ from core.models import Organization
 from orders.models import Order
 from users.models import User
 
-from .models import ShiftMember
+from .models import Shift, ShiftMember
+from .services import add_member
 
 
 def current_work_member(user, today):
@@ -17,11 +18,52 @@ def current_work_member(user, today):
     return active or members.filter(shift__date=today).first()
 
 
+@transaction.atomic
+def start_on_login(user):
+    """Только явный вход. Обновление токена не начинает рабочий день."""
+    if not user.is_staff_role or not user.is_active or user.is_superuser or user.is_platform_admin:
+        return
+    Organization.objects.select_for_update().get(pk=user.organization_id)
+    user = User.tenant.select_for_update().get(pk=user.pk)
+    now = timezone.now()
+    today = timezone.localdate(now)
+    member = current_work_member(user, today)
+    if member and (member.work_started_at or member.shift.closed_at):
+        return  # Открытая ночная смена или уже завершённый рабочий день.
+    if member is None:
+        if Shift.objects.filter(date=today, closed_at__isnull=False).exists():
+            return
+        _, member = add_member(user, today, by=user)
+    member.work_started_at = now
+    member.save(update_fields=["work_started_at"])
+
+
+@transaction.atomic
+def close_day(user, shift_id, expected_members):
+    """Завершить только подтверждённые личные смены выбранного дня."""
+    Organization.objects.select_for_update().get(pk=user.organization_id)
+    shift = Shift.objects.select_for_update().filter(pk=shift_id).first()
+    now = timezone.now()
+    if not shift or shift.date > timezone.localdate(now):
+        raise ValueError("Выберите существующую смену за сегодня или прошлый день.")
+    if shift.closed_at:
+        return shift.date
+    active = shift.members.filter(work_started_at__isnull=False, work_ended_at__isnull=True)
+    if set(active.values_list("pk", flat=True)) != set(expected_members):
+        raise ValueError("Состав смены изменился. Проверьте список и подтвердите закрытие ещё раз.")
+    active.update(work_ended_at=now)
+    shift.closed_at = now
+    shift.save(update_fields=["closed_at"])
+    return shift.date
+
+
 def work_state(user, member, today):
     orders = []
     phase = "unassigned"
+    if member is None and Shift.objects.filter(date=today, closed_at__isnull=False).exists():
+        phase = "closed"
     if member is not None:
-        if member.work_ended_at:
+        if member.work_ended_at or member.shift.closed_at:
             phase = "closed"
         elif member.work_started_at:
             phase = "open"
@@ -40,8 +82,9 @@ def work_state(user, member, today):
         "state": phase,
         "member_id": member.pk if member else None,
         "date": (member.shift.date if member else today).isoformat(),
-        "started_at": timezone.localtime(member.work_started_at).isoformat() if phase in ("open", "closed") else None,
-        "ended_at": timezone.localtime(member.work_ended_at).isoformat() if phase == "closed" else None,
+        "worked_minutes": member.worked_minutes if member else None,
+        "started_at": timezone.localtime(member.work_started_at).isoformat() if member and member.work_started_at else None,
+        "ended_at": timezone.localtime(member.work_ended_at).isoformat() if member and member.work_ended_at else None,
         "open_orders": [
             {"id": row["id"], "table": row["table"], "number": row["daily_number"] or row["id"]}
             for row in orders[:8]

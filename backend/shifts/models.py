@@ -1,7 +1,7 @@
 """Смены персонала и расчёт дневной оплаты.
 
-Смена — это рабочий день заведения. Состав смены ставит менеджер (роль «Склад»)
-или админ. Сотрудник отмечает начало и завершение своей назначенной смены. Каждого
+Смена — это рабочий день заведения. Состав планирует менеджер или админ.
+При входе сотрудник автоматически добавляется и отмечает начало работы. Каждого
 ставят с типом смены («08:00–20:00») и ролью — от них зависит ставка.
 Как считается выплата, задаёт схема оплаты (Scheme), см. shifts/services.py.
 """
@@ -190,6 +190,7 @@ class Shift(TenantModel):
     чтобы правка ставки в админке не переписывала историю выплат."""
 
     date = models.DateField("Дата")
+    closed_at = models.DateTimeField("Общая смена закрыта", null=True, editable=False)
     scheme = models.CharField(
         "Схема оплаты", max_length=8, choices=Scheme.choices, default=Scheme.EVEN
     )
@@ -298,6 +299,12 @@ class ShiftMember(TenantModel):
 
     def __str__(self):
         return f"{self.user} — {self.shift}"
+
+    @property
+    def worked_minutes(self):
+        if not self.work_started_at or not self.work_ended_at:
+            return None
+        return int((self.work_ended_at - self.work_started_at).total_seconds() // 60)
 
     @property
     def hours(self) -> Decimal | None:

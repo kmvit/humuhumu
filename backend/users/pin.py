@@ -17,6 +17,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from core import tablet
 from core.models import Organization
+from shifts.work import start_on_login
 from .models import PinAttempt, StaffPin
 
 
@@ -92,6 +93,7 @@ def login(request):
     PinAttempt.objects.create(challenge_hash=challenge_hash, device_hash=device_hash, failed=failed)
     if failed:
         return Response(status=429 if device_failures.count() >= 5 or failures.count() >= 20 else 401)
+    start_on_login(entry.user)
     refresh = RefreshToken.for_user(entry.user)
     refresh["staff_pin_id"] = entry.pk
     return Response({"access": str(refresh.access_token), "refresh": str(refresh)})

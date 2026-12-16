@@ -43,7 +43,12 @@ from .services import (
     update_member,
     user_name,
 )
-from .work import change_work_shift, current_work_member, work_state
+from .work import change_work_shift, close_day, current_work_member, work_state
+
+
+class CloseDaySerializer(serializers.Serializer):
+    shift_id = serializers.IntegerField(min_value=1)
+    member_ids = serializers.ListField(child=serializers.IntegerField(min_value=1))
 
 
 class WorkShiftCommandSerializer(serializers.Serializer):
@@ -70,7 +75,7 @@ class ShiftViewSet(viewsets.ViewSet):
             return [IsWarehouseOrAdmin(), RequiresShifts()]
         if self.action in (
             "add_member", "remove_member", "update_member", "staff", "set_penalty",
-            "options",
+            "options", "close_day",
         ):
             return [IsWarehouseOrAdmin(), RequiresShifts()]
         # Ставка и процент бонуса — деньги персонала: их задаёт владелец,
@@ -186,6 +191,17 @@ class ShiftViewSet(viewsets.ViewSet):
             )
         return self._day_response(request, day)
 
+    @action(detail=False, methods=["post"], url_path="close_day")
+    def close_day(self, request):
+        command = CloseDaySerializer(data=request.data)
+        command.is_valid(raise_exception=True)
+        data = command.validated_data
+        try:
+            day = close_day(request.user, data["shift_id"], data["member_ids"])
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        return self._day_response(request, day)
+
     @action(detail=False, methods=["get", "post"], url_path="work")
     def work(self, request):
         if request.method == "GET":
@@ -282,7 +298,7 @@ class ShiftViewSet(viewsets.ViewSet):
         """
         day = timezone.localdate()
         in_shift = set(
-            ShiftMember.objects.filter(work_ended_at__isnull=True)
+            ShiftMember.objects.filter(work_ended_at__isnull=True, shift__closed_at__isnull=True)
             .filter(Q(shift__date=day) | Q(work_started_at__isnull=False))
             .values_list("user_id", flat=True)
         )

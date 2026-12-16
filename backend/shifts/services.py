@@ -404,12 +404,14 @@ def _set_type(member, shift_type) -> None:
     member.planned_hours = shift_type.hours if shift_type else None
 
 
+@transaction.atomic
 def add_member(user, day, by=None, shift_type=None, role=None, is_senior=False):
     """Менеджер ставит работника в смену на день.
 
     Тип смены не указан — первый из настроенных: у кафе с одним видом
     смены менеджеру незачем выбирать каждый раз.
     """
+    User.tenant.select_for_update().get(pk=user.pk)
     shift = get_shift(day, create=True)
     member = ShiftMember.objects.filter(shift=shift, user=user).first()
     if member:
@@ -580,7 +582,7 @@ def remove_member(user, day):
         raise ValueError("По этой смене уже есть отметка о начале работы.")
     if member:
         member.delete()
-    if not shift.members.exists():
+    if not shift.closed_at and not shift.members.exists():
         shift.delete()
         return None
     return shift
@@ -732,6 +734,7 @@ def shift_report(shift=None, day=None, *, payout_inputs=None) -> dict:
                 "shift_type_name": m.shift_type_name,
                 "starts_at": m.starts_at.strftime("%H:%M") if m.starts_at else None,
                 "ends_at": m.ends_at.strftime("%H:%M") if m.ends_at else None,
+                "worked_minutes": m.worked_minutes,
                 "work_started_at": timezone.localtime(m.work_started_at).isoformat() if m.work_started_at else None,
                 "work_ended_at": timezone.localtime(m.work_ended_at).isoformat() if m.work_ended_at else None,
                 "hours": str(m.hours) if m.hours is not None else None,
@@ -787,6 +790,7 @@ def shift_report(shift=None, day=None, *, payout_inputs=None) -> dict:
 
     return {
         "id": shift.id if shift else None,
+        "closed_at": timezone.localtime(shift.closed_at).isoformat() if shift and shift.closed_at else None,
         "date": day.isoformat(),
         "scheme": scheme,
         "senior_bonus": str(money(senior_bonus)),

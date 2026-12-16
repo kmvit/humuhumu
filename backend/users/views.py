@@ -2,6 +2,7 @@ from rest_framework import generics, permissions
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.views import TokenObtainPairView
 
+from shifts.work import start_on_login
 from .models import User
 from .serializers import MeSerializer, RegisterSerializer
 
@@ -23,6 +24,11 @@ class LoginSerializer(TokenObtainPairSerializer):
     default_error_messages = {
         "no_active_account": "Неверный логин или пароль",
     }
+
+    def validate(self, attrs):
+        tokens = super().validate(attrs)
+        start_on_login(self.user)
+        return tokens
 
 
 class LoginView(TokenObtainPairView):

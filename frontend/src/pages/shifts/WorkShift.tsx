@@ -5,6 +5,7 @@ import Modal from "../../components/ui/Modal";
 type WorkState = {
   state: "unassigned" | "scheduled" | "open" | "closed";
   member_id: number | null;
+  worked_minutes?: number | null;
   started_at: string | null;
   ended_at: string | null;
   open_orders: { id: number; table: string; number: number }[];
@@ -14,7 +15,7 @@ type WorkState = {
 
 const endpoint = "/shifts/work/";
 const titles = {
-  unassigned: "Смена не назначена",
+  unassigned: "Нет открытой смены",
   scheduled: "Смена назначена",
   open: "Смена открыта",
   closed: "Смена закрыта",
@@ -79,6 +80,7 @@ export default function WorkShift({ onChanged }: { onChanged: () => void }) {
             {work ? titles[work.state] : "Статус смены"}
             {work?.started_at && ` · с ${work.started_at.slice(11, 16)}`}
             {work?.ended_at && ` до ${work.ended_at.slice(11, 16)}`}
+            {work?.worked_minutes != null && ` · ${Math.floor(work.worked_minutes / 60)} ч ${work.worked_minutes % 60} мин`}
           </p>
         </div>
         <div className="wrap">
@@ -90,7 +92,7 @@ export default function WorkShift({ onChanged }: { onChanged: () => void }) {
             <button className="btn sm" disabled={busy} onClick={() => {
               if (work.open_order_count) setConfirm(true);
               else void change("close");
-            }}>Закрыть смену</button>
+            }}>Завершить смену</button>
           )}
         </div>
       </div>

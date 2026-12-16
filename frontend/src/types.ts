@@ -510,6 +510,7 @@ export interface ShiftMember {
   /** «08:00» — фактическое время, менеджер может поправить поверх типа. */
   starts_at: string | null;
   ends_at: string | null;
+  worked_minutes?: number | null;
   work_started_at?: string | null;
   work_ended_at?: string | null;
   hours: string | null;
@@ -629,6 +630,7 @@ export interface StaffUser {
 
 /** Смена (рабочий день): состав, выручка и расчёт оплаты. */
 export interface Shift {
+  closed_at?: string | null;
   id: number | null;
   date: string;
   scheme: PayScheme;

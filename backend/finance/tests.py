@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.utils import timezone
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.models import SiteSettings
 from orders.models import Order, Table
@@ -39,12 +40,9 @@ class PayrollStatementTests(APITestCase):
         self.month = self.today.strftime("%Y-%m")
 
     def auth(self, user):
-        res = self.client.post(
-            "/api/auth/token/",
-            {"username": user.username, "password": "demo12345"},
-            format="json",
-        )
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
+        # Выбираем участника теста без автоматического изменения состава для расчёта выплат.
+        token = RefreshToken.for_user(user).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def sale(self, total, table="1"):
         Order.objects.create(
@@ -413,12 +411,21 @@ class ProfitReportTests(APITestCase):
         )
 
     def auth(self, user):
-        res = self.client.post(
-            "/api/auth/token/",
-            {"username": user.username, "password": "demo12345"},
-            format="json",
-        )
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
+        # Просмотр отчёта в уже действующем сеансе не должен менять тестовый ФОТ.
+        token = RefreshToken.for_user(user).access_token
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_explicit_login_accrues_one_shift_even_after_second_login(self):
+        cfg = ShiftSettings.load()
+        cfg.daily_rate = Decimal("1250")
+        cfg.save()
+        for _ in range(2):
+            res = self.client.post("/api/auth/token/", {
+                "username": self.manager.username, "password": "demo12345",
+            }, format="json")
+            self.assertEqual(res.status_code, 200)
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
+            self.assertEqual(self.report()["payroll"], "1250.00")
 
     def sell(self, variant, qty, method="cash"):
         from orders.models import Order, OrderItem

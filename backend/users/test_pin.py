@@ -2,6 +2,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
+from shifts.models import ShiftMember
 from core.models import Organization
 from core.tenancy import organization_context
 from core.test_tablet import signed_proof
@@ -113,6 +114,9 @@ class PinTests(TestCase):
                 access = self.login(self.proof(pin, key)).data["access"]
                 me = self.pos.get("/api/users/me/", HTTP_AUTHORIZATION="Bearer " + access)
                 self.assertEqual((me.data["id"], me.data["role"]), (result.data["id"], role))
+            members = ShiftMember.all_objects.filter(user_id=result.data["id"])
+            self.assertEqual(members.count(), 1)
+            self.assertIsNotNone(members.get().work_started_at)
         self.assertEqual(self.api.patch(self.url, {"pin": "000010"}).status_code, 400)
         self.assertEqual(self.login(self.proof()).status_code, 200)
 
